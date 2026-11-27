@@ -325,13 +325,13 @@ class ProxySupportTests(unittest.TestCase):
         self.assertEqual(pac.dwAutoDetectFlags, 0)
         self.assertFalse(pac.lpvReserved)
         self.assertEqual(pac.dwReserved, 0)
-        self.assertTrue(pac.fAutoLogonIfChallenged)
+        self.assertFalse(pac.fAutoLogonIfChallenged)
         detect = main._fill_winhttp_autoproxy_options(options_cls(), '')
         self.assertEqual(detect.dwFlags, 0x00000001)
         self.assertEqual(detect.dwAutoDetectFlags, 0x00000003)
         self.assertFalse(detect.lpvReserved)
         self.assertEqual(detect.dwReserved, 0)
-        self.assertTrue(detect.fAutoLogonIfChallenged)
+        self.assertFalse(detect.fAutoLogonIfChallenged)
 
     def test_get_windows_proxy_passes_sdk_pac_options(self):
         if sys.platform != 'win32':
@@ -370,7 +370,7 @@ class ProxySupportTests(unittest.TestCase):
         self.assertEqual(captured['dwAutoDetectFlags'], 0x00000003)
         self.assertFalse(captured['lpvReserved'])
         self.assertEqual(captured['dwReserved'], 0)
-        self.assertTrue(captured['fAutoLogonIfChallenged'])
+        self.assertFalse(captured['fAutoLogonIfChallenged'])
         if ctypes.sizeof(ctypes.c_void_p) == 8:
             self.assertEqual(captured['size'], 32)
 
@@ -2764,6 +2764,67 @@ class EditMenuTests(unittest.TestCase):
         readme = read_text(os.path.join(os.path.dirname(os.path.abspath(main.__file__)), "README.md"))
         self.assertIn("复制完整路径、相对路径在菜单「编辑」中", readme)
         self.assertIn("入口在菜单「编辑」", readme)
+
+class ReviewFixTests(unittest.TestCase):
+    def test_nested_small_repeats_are_rejected(self):
+        ok, error = main._validate_project_regex(r'^S((?:0|00){1,8}){1,8}$')
+        self.assertFalse(ok)
+        self.assertIn('回溯', error)
+        ok, error = main._validate_project_regex(r'^S(\d{1,2}){2,10}$')
+        self.assertTrue(ok, error)
+
+    def test_verbose_flag_is_rejected(self):
+        ok, error = main._validate_project_regex(r'(?x)^S(\d+) (\d+)$')
+        self.assertFalse(ok)
+        self.assertIn('回溯', error)
+
+    def test_proxy_list_keeps_the_first_value(self):
+        proxies = main._parse_proxy_list('http=127.0.0.1:1;http=127.0.0.1:2')
+        self.assertEqual(proxies['http'], 'http://127.0.0.1:1')
+
+    def test_all_proxy_fills_https(self):
+        with mock.patch.object(main.urllib.request, 'getproxies_environment', return_value={'all': 'http://127.0.0.1:9'}):
+            with mock.patch.object(main.sys, 'platform', 'linux'):
+                proxies = main._get_proxy_map_for_url('https://example.invalid/update')
+        self.assertEqual(proxies.get('https'), 'http://127.0.0.1:9')
+
+    def test_descendant_match_ignores_case(self):
+        self.assertTrue(main._path_is_strict_descendant(r'C:\Foo\Bar', r'c:\foo'))
+        self.assertFalse(main._path_is_strict_descendant(r'c:\foo', r'C:\Foo\Bar'))
+
+    def test_zero_inode_still_identifies_the_file(self):
+        class FakeStat(object):
+            st_ino = 0
+            st_dev = 7
+            st_size = 11
+            st_mtime_ns = 13
+            st_ctime_ns = 17
+
+        with mock.patch.object(main.os, 'lstat', return_value=FakeStat()):
+            identity = main._object_identity(r'C:\project\a.txt')
+        self.assertEqual(identity[0], 'stat')
+        self.assertEqual(identity[1:], (7, 11, 13, 17 if sys.platform == 'win32' else None))
+
+    def test_7z_split_path_line_is_rejected(self):
+        output = 'Header\n----------\nPath = a\n..\\evil.txt\nSize = 1'
+        with self.assertRaises(main.ArchiveSafetyError):
+            main._parse_7z_slt_output(output)
+
+    def test_7z_preview_cap_stops_without_error(self):
+        output = (
+            'Header\n----------\nPath = a.txt\nSize = 1\n\n'
+            'Path = b.txt\nSize = 1\n'
+        )
+        entries = main._parse_7z_slt_output(output, max_entries=1)
+        self.assertEqual([item['name'] for item in entries], ['a.txt'])
+        self.assertTrue(entries.truncated)
+
+    def test_ftp_redirect_is_rejected(self):
+        handler = main._HttpHttpsRedirectHandler()
+        request = main.urllib.request.Request('https://example.invalid/file')
+        with self.assertRaises(ValueError):
+            handler.redirect_request(request, None, 302, 'Found', {}, 'ftp://example.invalid/file')
+
 
 if __name__ == '__main__':
     unittest.main()

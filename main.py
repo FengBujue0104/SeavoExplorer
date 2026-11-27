@@ -41,7 +41,7 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QTreeView, QTextEdit,
                                 QToolButton, QProgressDialog,
                                 QCheckBox, QComboBox, QListWidget, QListWidgetItem,
                                 QAction)
-from PyQt5.QtCore import QDir, Qt, QModelIndex, QThread, pyqtSignal, QRect, QUrl, QMimeData, QTimer, QEvent
+from PyQt5.QtCore import QDir, Qt, QModelIndex, QThread, pyqtSignal, QRect, QUrl, QMimeData, QTimer, QEvent, QEventLoop
 from PyQt5.QtGui import QFont, QPixmap, QImage, QIcon, QPainter, QColor, QPen, QKeySequence, QFontDatabase, QIntValidator
 
 _SPLASH_PIXMAP = None
@@ -460,6 +460,12 @@ def _regex_sequence_has_adjacent_repeats(nodes):
 
 
 def _regex_node_is_unsafe(node):
+    if (
+        node.kind == 'group'
+        and _regex_quantifier_repeats_more_than_once(node.quantifier)
+        and any(_regex_contains_repeating_group(child) for child in node.children)
+    ):
+        return True
     if node.kind == 'group' and _regex_quantifier_is_repeated(node.quantifier):
         if node.has_alternation:
             return True
@@ -476,6 +482,21 @@ def _regex_node_is_unsafe(node):
     return False
 
 
+def _regex_quantifier_repeats_more_than_once(quantifier):
+    if quantifier is None:
+        return False
+    _minimum, maximum = quantifier
+    return maximum is None or maximum > 1
+
+
+def _regex_contains_repeating_group(node):
+    if node.kind != 'group':
+        return False
+    if _regex_quantifier_repeats_more_than_once(node.quantifier):
+        return True
+    return any(_regex_contains_repeating_group(child) for child in node.children)
+
+
 def _is_regex_safe(pattern):
     r"""检测正则是否有 ReDoS（灾难性回溯）风险（结构启发式）。
 
@@ -486,7 +507,10 @@ def _is_regex_safe(pattern):
     Python 的 re 在 C 层持有 GIL，灾难性回溯无法被 requestInterruption()
     中断；本函数只做结构分析，绝不执行可疑模式的搜索。复杂/无法解析的结构
     按 fail-closed 处理，返回不安全；外层仅 ? 或 {0,1} 的可选组不视为重复。
+    一组会重复的组里面再套一组会重复的组也会拒绝。单层且上限不超过 16 的重复仍放行。
     """
+    if re.search(r'\(\?[aiLmsux\-]*x', pattern):
+        return False, 'verbose inline flag is not supported'
     try:
         re.compile(pattern)
     except re.error as e:
@@ -501,7 +525,7 @@ def _is_regex_safe(pattern):
     except Exception:
         return False, 'regex structure is too complex to analyze safely'
 
-APP_VERSION = '0.7.1'
+APP_VERSION = '0.7.2'
 GITHUB_REPO_URL = 'https://github.com/FengBujue0104/SeavoExplorer/'
 GITHUB_RELEASES_URL = 'https://github.com/FengBujue0104/SeavoExplorer/releases'
 GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/FengBujue0104/SeavoExplorer/releases/latest'
@@ -529,20 +553,20 @@ def _path_identity(path):
     return os.path.normcase(normalized) if normalized else ''
 
 
-def _is_reparse_point(path):
-    """Fail closed for symlinks, junctions and Windows reparse points."""
+def _reparse_point_state(path):
+    """返回 yes / no / unknown。unknown 表示属性读失败，不是已确认的重解析点。"""
     try:
         if os.path.islink(path):
-            return True
+            return 'yes'
     except OSError:
-        return True
+        return 'unknown'
     is_junction = getattr(os.path, 'isjunction', None)
     if callable(is_junction):
         try:
             if is_junction(path):
-                return True
+                return 'yes'
         except OSError:
-            return True
+            return 'unknown'
     if sys.platform == 'win32':
         try:
             get_attributes = ctypes.windll.kernel32.GetFileAttributesW
@@ -550,11 +574,30 @@ def _is_reparse_point(path):
             get_attributes.restype = ctypes.c_uint32
             attributes = get_attributes(str(path))
             if attributes == 0xFFFFFFFF:
-                return True
-            return bool(attributes & 0x0400)
+                return 'unknown'
+            if attributes & 0x0400:
+                return 'yes'
+            return 'no'
         except Exception:
-            return True
-    return False
+            return 'unknown'
+    return 'no'
+
+
+def _is_reparse_point(path):
+    """扫描等路径把读失败也当成重解析点跳过，避免跟着链接走出去。"""
+    return _reparse_point_state(path) != 'no'
+
+
+def _zip_path_allowed(path, skipped):
+    """确认是重解析点就跳过并记下；属性读失败则停止打包。"""
+    state = _reparse_point_state(path)
+    if state == 'unknown':
+        raise ValueError('无法读取属性，已停止打包：%s' % path)
+    if state == 'yes':
+        if skipped is not None:
+            skipped.append(path)
+        return False
+    return True
 
 
 def _format_byte_size(size):
@@ -768,10 +811,10 @@ def _object_identity(path):
         info = os.lstat(path)
     except OSError:
         return None
-    if not info.st_ino:
-        return None
     created = getattr(info, 'st_birthtime_ns', info.st_ctime_ns) if sys.platform == 'win32' else None
-    return info.st_dev, info.st_ino, created
+    if info.st_ino:
+        return ('ino', info.st_dev, info.st_ino, created)
+    return ('stat', info.st_dev, info.st_size, getattr(info, 'st_mtime_ns', None), created)
 
 
 def _identity_matches(path, identity):
@@ -832,6 +875,18 @@ def _apply_undo_create_paths(paths, recycle_fn, identities):
 def _path_in_list(paths, path):
     key = _path_identity(path)
     return bool(key) and any(_path_identity(item) == key for item in paths)
+
+
+def _path_is_strict_descendant(path, ancestor):
+    """path 是否在 ancestor 里面。比较前先规范化大小写。"""
+    path_key = _path_identity(path)
+    ancestor_key = _path_identity(ancestor)
+    if not path_key or not ancestor_key or path_key == ancestor_key:
+        return False
+    try:
+        return os.path.commonpath([path_key, ancestor_key]) == ancestor_key
+    except ValueError:
+        return False
 
 
 def _get_path_mapping_value(mapping, path, default=None):
@@ -906,7 +961,7 @@ def _bind_label_click(widget, handler):
     widget.mouseDoubleClickEvent = _ignore_double_click
 
 
-def _copy_file_exclusive(source_path, destination_path):
+def _copy_file_exclusive(source_path, destination_path, is_canceled=None):
     """Copy a file to an exact candidate without overwriting it.
 
     The temporary file is created with an unpredictable name in the target
@@ -918,22 +973,59 @@ def _copy_file_exclusive(source_path, destination_path):
     fd, temporary = tempfile.mkstemp(
         prefix='.' + base_name + '.', suffix='.tmp', dir=parent_dir
     )
-    os.close(fd)
+    stream = None
     try:
-        shutil.copy2(source_path, temporary)
+        stream = os.fdopen(fd, 'wb')
+        fd = None
+        with open(source_path, 'rb') as source:
+            while True:
+                if is_canceled is not None and is_canceled():
+                    raise ArchiveExtractionCanceled()
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                stream.write(chunk)
+        stream.flush()
+        os.fsync(stream.fileno())
+        stream.close()
+        stream = None
         try:
             os.rename(temporary, destination_path)
         except OSError as error:
             if isinstance(error, FileExistsError) or getattr(error, 'winerror', None) in (80, 183):
                 raise FileExistsError(destination_path) from error
             raise
+        try:
+            shutil.copystat(source_path, destination_path)
+        except OSError:
+            pass
         return destination_path
     finally:
+        if stream is not None:
+            stream.close()
+        elif fd is not None:
+            os.close(fd)
         try:
             if os.path.exists(temporary):
                 os.remove(temporary)
         except OSError:
             pass
+
+
+def _write_zip_member(zf, file_path, arcname, is_canceled=None):
+    import zipfile
+    if is_canceled is not None and is_canceled():
+        raise ArchiveExtractionCanceled()
+    info = zipfile.ZipInfo.from_file(file_path, arcname)
+    info.compress_type = zf.compression
+    with zf.open(info, 'w') as dest, open(file_path, 'rb') as source:
+        while True:
+            if is_canceled is not None and is_canceled():
+                raise ArchiveExtractionCanceled()
+            chunk = source.read(1024 * 1024)
+            if not chunk:
+                break
+            dest.write(chunk)
 
 
 def _dedupe_zip_source_paths(paths):
@@ -1048,7 +1140,9 @@ def _decode_text_bytes(raw):
 
 
 # Windows 文件属性
+FILE_ATTRIBUTE_READONLY = 0x01
 FILE_ATTRIBUTE_HIDDEN = 0x02
+FILE_ATTRIBUTE_NORMAL = 0x80
 
 # 项目版本文件夹默认子目录模板（集中定义，避免对话框与默认设置各写一份）
 DEFAULT_STRUCTURE_FOLDERS = ['BOM', 'SCH', '物料', '评审', '信号测试']
@@ -1092,6 +1186,7 @@ PREVIEW_EXCEL_MAX_COLUMNS = 64
 PREVIEW_EXCEL_MAX_SHEETS = 20
 PREVIEW_DOCX_PARAGRAPHS = 20
 PREVIEW_DOC_LINES = 50
+PREVIEW_XLS_MAX_BYTES = 8 * 1024 * 1024
 PREVIEW_ARCHIVE_MAX_ENTRIES = 5000
 PREVIEW_ARCHIVE_MAX_OUTPUT_CHARS = 2 * 1024 * 1024
 # 视频预览截取位置(百分比),从左到右排列
@@ -1350,18 +1445,32 @@ def _zip_raw_entries(zf):
     return entries
 
 
-def _parse_7z_slt_output(output):
-    """解析 7z -slt 输出，并确保 EOF 前最后一个条目不会丢失。"""
-    entries = []
+def _parse_7z_slt_output(output, max_entries=None):
+    """解析 7z -slt 输出，并确保 EOF 前最后一个条目不会丢失。
+
+    max_entries 给出时，达到该数量就停止并标记 truncated，不把预览打成错误。
+    """
+    class _ParsedEntries(list):
+        def __init__(self):
+            super().__init__()
+            self.truncated = False
+
+    entries = _ParsedEntries()
     record = {}
     in_entries = False
+    truncated = False
+    limit = ARCHIVE_MAX_ENTRIES if max_entries is None else max_entries
 
     def flush_record():
-        nonlocal record
+        nonlocal record, truncated
         if not in_entries or 'Path' not in record:
             record = {}
             return
-        if len(entries) >= ARCHIVE_MAX_ENTRIES:
+        if len(entries) >= limit:
+            if max_entries is not None:
+                truncated = True
+                record = {}
+                return
             raise ArchiveSafetyError(f'压缩包条目超过 {ARCHIVE_MAX_ENTRIES} 个')
         attrs = record.get('Attributes', '')
         is_dir = record.get('Folder') == '+' or 'D' in attrs
@@ -1384,13 +1493,22 @@ def _parse_7z_slt_output(output):
         if line == '----------':
             flush_record()
             in_entries = True
+            if truncated:
+                break
             continue
         if not line:
             flush_record()
+            if truncated:
+                break
             continue
-        if ' = ' not in line:
+        if ' = ' in line:
+            key, value = line.split(' = ', 1)
+        elif line.endswith(' ='):
+            key, value = line[:-2].rstrip(), ''
+        else:
+            if in_entries and record:
+                raise ArchiveSafetyError('7-Zip 列表含无法解析的续行')
             continue
-        key, value = line.split(' = ', 1)
         if in_entries and key in ('Size', 'Packed Size'):
             try:
                 value = int(value) if value or key == 'Size' else 0
@@ -1400,6 +1518,7 @@ def _parse_7z_slt_output(output):
                 raise ArchiveSafetyError('7-Zip 条目大小无效')
         record[key] = value
     flush_record()
+    entries.truncated = truncated
     return entries
 
 
@@ -1662,10 +1781,11 @@ def _inspect_7z_archive(
     archive_path,
     is_canceled=lambda: False,
     process_callback=None,
+    max_entries=None,
 ):
     cmd = [sevenzip, 'l', '-slt', '-sccUTF-8', '-p', '--', archive_path]
     output = _run_7z_process(cmd, 120, is_canceled, process_callback)
-    return _parse_7z_slt_output(output)
+    return _parse_7z_slt_output(output, max_entries=max_entries)
 
 
 def _extract_7z_to_stage(
@@ -2125,10 +2245,10 @@ def _parse_proxy_list(raw_value):
         if not proxy_url:
             continue
         if key in ('http', 'https'):
-            result[key] = proxy_url
+            result.setdefault(key, proxy_url)
         elif key in (None, 'all', 'proxy'):
-            result['http'] = proxy_url
-            result['https'] = proxy_url
+            result.setdefault('http', proxy_url)
+            result.setdefault('https', proxy_url)
     return result
 
 
@@ -2205,7 +2325,7 @@ def _fill_winhttp_autoproxy_options(options, auto_url):
         options.lpszAutoConfigUrl = None
     options.lpvReserved = None
     options.dwReserved = 0
-    options.fAutoLogonIfChallenged = True
+    options.fAutoLogonIfChallenged = False
     return options
 
 
@@ -2293,10 +2413,12 @@ def _get_windows_proxy_for_url(url):
 
 def _get_proxy_map_for_url(url):
     """Combine environment proxy variables with Windows system/PAC settings."""
-    proxies = urllib.request.getproxies_environment()
-    if sys.platform == 'win32' and not proxies.get('all') and (
-        not proxies.get('http') or not proxies.get('https')
-    ):
+    proxies = dict(urllib.request.getproxies_environment())
+    all_proxy = proxies.get('all')
+    if all_proxy:
+        proxies.setdefault('http', all_proxy)
+        proxies.setdefault('https', all_proxy)
+    if sys.platform == 'win32' and not proxies.get('https'):
         windows_proxies = _get_windows_proxy_for_url(url)
         for key in ('http', 'https'):
             if not proxies.get(key) and windows_proxies.get(key):
@@ -2316,11 +2438,24 @@ def _validate_network_url(url):
     return value
 
 
+class _HttpHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = urllib.request.HTTPRedirectHandler.redirect_request(
+            self, req, fp, code, msg, headers, newurl
+        )
+        if redirected is not None:
+            _validate_network_url(redirected.full_url)
+        return redirected
+
+
 def _urlopen_with_proxy(request, timeout):
     """Open a URL through explicit proxy settings when one is available."""
     url = _validate_network_url(getattr(request, 'full_url', None) or str(request))
     proxies = _get_proxy_map_for_url(url)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+    opener = urllib.request.build_opener(
+        _HttpHttpsRedirectHandler,
+        urllib.request.ProxyHandler(proxies),
+    )
     return opener.open(request, timeout=timeout)
 
 class UpdateDownloadIntegrityError(Exception):
@@ -2626,6 +2761,198 @@ class ArchiveExtractThread(QThread):
             self._process = None
 
 
+class PreviewReadThread(QThread):
+    """在后台读取 PDF、表格、文档或图片，避免卡住界面。"""
+    result_ready = pyqtSignal(str, str, object)
+
+    def __init__(self, path, kind, reader, parent=None):
+        super().__init__(parent)
+        self.path = path
+        self.kind = kind
+        self.reader = reader
+
+    def run(self):
+        try:
+            payload = self.reader()
+        except Exception as error:
+            if not self.isInterruptionRequested():
+                self.result_ready.emit(self.path, 'error', str(error))
+            return
+        if not self.isInterruptionRequested():
+            self.result_ready.emit(self.path, self.kind, payload)
+
+
+class _BackgroundCallThread(QThread):
+    def __init__(self, work, is_canceled):
+        super().__init__()
+        self._work = work
+        self._is_canceled = is_canceled
+        self.error = None
+        self.value = None
+
+    def run(self):
+        try:
+            self.value = self._work(self._is_canceled)
+        except Exception as error:
+            self.error = error
+
+
+def _run_with_progress(title, work):
+    """有界面时在后台跑 work，并显示可取消的进度。没有界面时直接跑完。"""
+    if QApplication.instance() is None:
+        return work(lambda: False)
+    cancelled = {'flag': False}
+
+    def is_canceled():
+        return cancelled['flag']
+
+    thread = _BackgroundCallThread(work, is_canceled)
+    progress = QProgressDialog(title, '取消', 0, 0)
+    progress.setWindowModality(Qt.ApplicationModal)
+    progress.setMinimumDuration(400)
+    progress.setAutoClose(False)
+    progress.setAutoReset(False)
+
+    def on_cancel():
+        cancelled['flag'] = True
+        progress.setLabelText(title + '（正在取消）')
+
+    progress.canceled.connect(on_cancel)
+    loop = QEventLoop()
+    thread.finished.connect(loop.quit)
+    thread.start()
+    progress.show()
+    loop.exec_()
+    progress.close()
+    if thread.isRunning():
+        thread.wait(30000)
+    if isinstance(thread.error, ArchiveExtractionCanceled):
+        return None
+    if thread.error is not None:
+        raise thread.error
+    return thread.value
+
+
+def _read_pdf_preview(file_path):
+    if not PdfReader:
+        return 'PDF文件预览功能需要安装PyPDF2库'
+    content = f'PDF文件: {os.path.basename(file_path)}\n\n'
+    try:
+        with open(file_path, 'rb') as stream:
+            reader = PdfReader(stream)
+            content += f'页数: {len(reader.pages)}\n\n'
+            for i, page in enumerate(reader.pages[:PREVIEW_PDF_PAGES]):
+                content += f'第 {i+1} 页:\n{page.extract_text()}\n\n'
+    except Exception as error:
+        content += f'PDF读取错误: {error}'
+    return content
+
+
+def _read_excel_preview(file_path, ext):
+    if ext == '.xls' and os.path.isfile(file_path) and os.path.getsize(file_path) > PREVIEW_XLS_MAX_BYTES:
+        return '文件较大，请用 Excel 打开。'
+    if ext in ('.xlsx', '.xlsm'):
+        is_macro = ext == '.xlsm'
+        if not load_workbook:
+            return 'Excel宏文件预览功能需要安装openpyxl库' if is_macro else 'Excel文件预览功能需要安装openpyxl库'
+        content = (f'Excel宏文件: {os.path.basename(file_path)}\n\n' if is_macro
+                   else f'Excel文件: {os.path.basename(file_path)}\n\n')
+        workbook = None
+        try:
+            workbook = load_workbook(file_path, read_only=True, keep_vba=False)
+            for sheet_name in workbook.sheetnames[:PREVIEW_EXCEL_MAX_SHEETS]:
+                content += f'工作表: {sheet_name}\n'
+                worksheet = workbook[sheet_name]
+                for row in worksheet.iter_rows(
+                    min_row=1, max_row=PREVIEW_EXCEL_MAX_ROWS,
+                    max_col=PREVIEW_EXCEL_MAX_COLUMNS, values_only=True,
+                ):
+                    content += '\t'.join(
+                        str(cell) if cell is not None else '' for cell in row[:PREVIEW_EXCEL_MAX_COLUMNS]
+                    ) + '\n'
+                content += '\n'
+        except Exception as error:
+            content += ('Excel宏文件读取错误: %s' % error) if is_macro else ('Excel读取错误: %s' % error)
+        finally:
+            if workbook is not None:
+                try:
+                    workbook.close()
+                except Exception:
+                    pass
+        return content
+    if not xlrd:
+        return 'Excel 97-2003文件预览功能需要安装xlrd库'
+    content = f'Excel文件(97-2003): {os.path.basename(file_path)}\n\n'
+    workbook = None
+    try:
+        workbook = xlrd.open_workbook(file_path)
+        for sheet_idx in range(min(workbook.nsheets, PREVIEW_EXCEL_MAX_SHEETS)):
+            sheet = workbook.sheet_by_index(sheet_idx)
+            content += f'工作表: {sheet.name}\n'
+            max_rows = min(sheet.nrows, PREVIEW_EXCEL_MAX_ROWS)
+            for row_idx in range(max_rows):
+                row_data = [
+                    str(sheet.cell(row_idx, col_idx).value)
+                    for col_idx in range(min(sheet.ncols, PREVIEW_EXCEL_MAX_COLUMNS))
+                ]
+                content += '\t'.join(row_data) + '\n'
+            content += '\n'
+    except Exception as error:
+        content += f'Excel读取错误: {error}'
+    finally:
+        if workbook is not None:
+            try:
+                workbook.release_resources()
+            except Exception:
+                pass
+    return content
+
+
+def _read_word_preview(file_path, ext):
+    if ext == '.docx':
+        if not Document:
+            return 'Word文件预览功能需要安装python-docx库'
+        content = f'Word文件: {os.path.basename(file_path)}\n\n'
+        try:
+            doc = Document(file_path)
+            for para in doc.paragraphs[:PREVIEW_DOCX_PARAGRAPHS]:
+                content += para.text + '\n'
+        except Exception as error:
+            content += f'Word读取错误: {error}'
+        return content
+    if not olefile:
+        return 'Word 97-2003文件预览功能需要安装olefile库'
+    content = f'Word文件(97-2003): {os.path.basename(file_path)}\n\n'
+    if os.path.isfile(file_path) and os.path.getsize(file_path) > 16 * 1024 * 1024:
+        return content + '文件较大，请用 Word 打开。'
+    ole = None
+    stream = None
+    try:
+        ole = olefile.OleFileIO(file_path)
+        if ole.exists('WordDocument'):
+            stream = ole.openstream('WordDocument')
+            data = stream.read(1024 * 1024)
+            text_parts = [chr(b) for b in data if 32 <= b < 127 or b in (10, 13, 9)]
+            text = ''.join(text_parts)
+            lines = [line.strip() for line in text.split('\n') if line.strip()]
+            content += '\n'.join(lines[:PREVIEW_DOC_LINES])
+            content += '\n\n（.doc 只抽出其中的英文字符，中文请用 Word 打开。）'
+    except Exception as error:
+        content += f'Word 97-2003读取错误: {error}'
+    finally:
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+        if ole is not None:
+            try:
+                ole.close()
+            except Exception:
+                pass
+    return content
+
+
 class ArchivePreviewThread(QThread):
     preview_ready = pyqtSignal(str)
 
@@ -2647,10 +2974,15 @@ class ArchivePreviewThread(QThread):
     def _read_preview(self):
         path = self.path
         if self.sevenzip:
-            entries = _inspect_7z_archive(self.sevenzip, path, self.isInterruptionRequested)
+            entries = _inspect_7z_archive(
+                self.sevenzip, path, self.isInterruptionRequested,
+                max_entries=PREVIEW_ARCHIVE_MAX_ENTRIES,
+            )
             count = len(entries)
             files = [(item['name'], item['size'], item['is_dir'])
                      for item in entries[:PREVIEW_ARCHIVE_MAX_ENTRIES]]
+            if getattr(entries, 'truncated', False):
+                count = max(count, PREVIEW_ARCHIVE_MAX_ENTRIES + 1)
         else:
             import zipfile
             with zipfile.ZipFile(path) as archive:
@@ -4153,9 +4485,10 @@ class WizardDialog(QDialog):
         (
             '二、预览工程文档',
             '''
-            <p>在右侧文件树中<b>单击</b>文件即可在下方预览区查看内容，无需打开外部程序：</p>
+            <p>在右侧文件树中单击文本、PDF、Excel、Word 或图片，可在下方预览区查看内容。视频预览默认不启用。</p>
             <ul>
-            <li>文本 / PDF / Excel / Word / 图片 / 视频缩略图</li>
+            <li>要看视频截图，请单击「显示预览」，或在预览设置中启用</li>
+            <li>文本超过 1MB 只显示开头。.docx 只显示前 20 段。.doc 只抽出其中的英文字符，中文请用 Word 打开</li>
             <li>压缩包（.zip/.rar/.7z）以树状结构显示内容；预览限制为最多 5000 项、树文本约 200 万字符</li>
             </ul>
             <p>如需预览或解压 <code>.rar</code> / <code>.7z</code>，请在 <b>设置 → 7-Zip路径设置</b> 中勾选启用，并指定官方 <code>7z.exe</code>。<code>.zip</code> 不受此开关影响。</p>
@@ -5002,13 +5335,23 @@ class MainWindow(QMainWindow):
         directory = os.path.dirname(file_path) or '.'
         base_name = os.path.basename(file_path)
         tmp_path = ''
+        original_attrs = None
         try:
             os.makedirs(directory, exist_ok=True)
             if os.path.exists(file_path):
                 try:
                     os.chmod(file_path, stat.S_IWRITE | stat.S_IREAD)
                     if sys.platform == 'win32':
-                        ctypes.windll.kernel32.SetFileAttributesW(file_path, 0x80)
+                        get_attributes = ctypes.windll.kernel32.GetFileAttributesW
+                        get_attributes.argtypes = [ctypes.c_wchar_p]
+                        get_attributes.restype = ctypes.c_uint32
+                        current = get_attributes(str(file_path))
+                        if current != 0xFFFFFFFF:
+                            original_attrs = int(current)
+                            cleared = original_attrs & ~FILE_ATTRIBUTE_READONLY
+                            if cleared == 0:
+                                cleared = FILE_ATTRIBUTE_NORMAL | (original_attrs & FILE_ATTRIBUTE_HIDDEN)
+                            ctypes.windll.kernel32.SetFileAttributesW(str(file_path), cleared)
                 except Exception:
                     pass
             fd, tmp_path = tempfile.mkstemp(
@@ -5022,6 +5365,11 @@ class MainWindow(QMainWindow):
             os.replace(tmp_path, file_path)
             tmp_path = ''
         except Exception:
+            if original_attrs is not None:
+                try:
+                    ctypes.windll.kernel32.SetFileAttributesW(str(file_path), original_attrs)
+                except Exception:
+                    pass
             return False
         finally:
             if tmp_path:
@@ -5798,22 +6146,26 @@ class MainWindow(QMainWindow):
             counter += 1
         return zip_path, zip_name
 
-    def _write_path_to_zip(self, zf, source_path, base_dir, excluded_paths=None, seen_arcnames=None):
+    def _write_path_to_zip(self, zf, source_path, base_dir, excluded_paths=None, seen_arcnames=None, skipped=None, is_canceled=None):
         """Write one selected path, excluding the output archive and duplicates."""
         excluded_keys = excluded_paths if excluded_paths is not None else set()
         if seen_arcnames is None:
             seen_arcnames = set()
+        if is_canceled is None:
+            is_canceled = lambda: False
+        if is_canceled():
+            raise ArchiveExtractionCanceled()
         source_key = _path_identity(source_path)
         if source_key in excluded_keys:
             return
-        if _is_reparse_point(source_path):
+        if not _zip_path_allowed(source_path, None):
             raise ValueError(f'不能将链接或重解析点打入压缩包：{source_path}')
         if os.path.isfile(source_path):
             arcname = os.path.relpath(source_path, base_dir).replace('\\', '/')
             if arcname in seen_arcnames:
                 return
             seen_arcnames.add(arcname)
-            zf.write(source_path, arcname)
+            _write_zip_member(zf, source_path, arcname, is_canceled)
             return
 
         folder_arcname = os.path.relpath(source_path, base_dir).replace('\\', '/') + '/'
@@ -5821,7 +6173,16 @@ class MainWindow(QMainWindow):
             seen_arcnames.add(folder_arcname)
             zf.writestr(folder_arcname, '')
         for root, dirs, files in os.walk(source_path):
-            dirs[:] = [name for name in dirs if not _is_reparse_point(os.path.join(root, name)) and _path_identity(os.path.join(root, name)) not in excluded_keys]
+            if is_canceled():
+                raise ArchiveExtractionCanceled()
+            kept_dirs = []
+            for name in dirs:
+                dir_path = os.path.join(root, name)
+                if _path_identity(dir_path) in excluded_keys:
+                    continue
+                if _zip_path_allowed(dir_path, skipped):
+                    kept_dirs.append(name)
+            dirs[:] = kept_dirs
             for dir_name in dirs:
                 dir_path = os.path.join(root, dir_name)
                 dir_arcname = os.path.relpath(dir_path, base_dir).replace('\\', '/') + '/'
@@ -5829,16 +6190,18 @@ class MainWindow(QMainWindow):
                     seen_arcnames.add(dir_arcname)
                     zf.writestr(dir_arcname, '')
             for file_name in files:
+                if is_canceled():
+                    raise ArchiveExtractionCanceled()
                 file_path = os.path.join(root, file_name)
-                if _is_reparse_point(file_path):
-                    continue
                 if _path_identity(file_path) in excluded_keys:
+                    continue
+                if not _zip_path_allowed(file_path, skipped):
                     continue
                 arcname = os.path.relpath(file_path, base_dir).replace('\\', '/')
                 if arcname in seen_arcnames:
                     continue
                 seen_arcnames.add(arcname)
-                zf.write(file_path, arcname)
+                _write_zip_member(zf, file_path, arcname, is_canceled)
 
     def _move_paths_to_recycle(self, file_paths):
         # 文件预览可能刚读取过目标；在所有删除入口先释放 GUI 侧引用和待执行预览。
@@ -5861,12 +6224,9 @@ class MainWindow(QMainWindow):
             for other in valid_paths:
                 if path == other:
                     continue
-                try:
-                    if os.path.commonpath([path, other]) == other:
-                        nested = True
-                        break
-                except ValueError:
-                    continue
+                if _path_is_strict_descendant(path, other):
+                    nested = True
+                    break
             if not nested:
                 filtered_paths.append(path)
         valid_paths = filtered_paths
@@ -7075,28 +7435,48 @@ class MainWindow(QMainWindow):
         # 目标目录：若 target_path 是目录则用它，否则用其所在目录
         target_dir = target_path if os.path.isdir(target_path) else os.path.dirname(target_path)
 
-        created = []
-        errors = []
-        for source in sources:
-            try:
-                dest = self._paste_single(source, target_dir)
-                if dest:
-                    created.append(dest)
-            except Exception as e:
-                errors.append(f"{os.path.basename(source)}: {str(e)}")
+        def work(is_canceled):
+            created_now = []
+            errors_now = []
+            for source in sources:
+                if is_canceled():
+                    return created_now, errors_now, True
+                try:
+                    dest = self._paste_single(source, target_dir, is_canceled=is_canceled)
+                    if dest:
+                        created_now.append(dest)
+                except ArchiveExtractionCanceled:
+                    return created_now, errors_now, True
+                except Exception as error:
+                    errors_now.append("%s: %s" % (os.path.basename(source), error))
+            return created_now, errors_now, False
+
+        try:
+            result = _run_with_progress('正在粘贴副本...', work)
+        except Exception as error:
+            QMessageBox.warning(self, "错误", "粘贴副本失败:\n%s" % error)
+            return
+        if result is None:
+            self.statusBar().showMessage('已取消粘贴')
+            return
+        created, errors, canceled = result
         push_undo = getattr(self, '_push_undo', None)
         if callable(push_undo) and created:
             push_undo(_make_undo_create(created, '粘贴副本'))
 
         if errors:
             QMessageBox.warning(self, "错误", "粘贴副本失败:\n" + "\n".join(errors))
-        if len(created) == 1:
+        if canceled:
+            self.statusBar().showMessage('已取消粘贴' if not created else '已取消粘贴，已完成的副本仍可撤回')
+        elif len(created) == 1:
             self.statusBar().showMessage(f"已粘贴副本: {os.path.basename(created[0])}")
         elif created:
             self.statusBar().showMessage(f"已粘贴 {len(created)} 个副本")
 
-    def _paste_single(self, source_path, target_dir):
+    def _paste_single(self, source_path, target_dir, is_canceled=None):
         """复制单项；目录成功复制后才发布到最终路径。"""
+        if is_canceled is None:
+            is_canceled = lambda: False
         if _is_reparse_point(source_path):
             raise OSError('无法复制链接或重解析点')
         is_directory = os.path.isdir(source_path)
@@ -7118,7 +7498,7 @@ class MainWindow(QMainWindow):
                 if not os.path.lexists(dest):
                     try:
                         if staged is None:
-                            _copy_file_exclusive(source_path, dest)
+                            _copy_file_exclusive(source_path, dest, is_canceled)
                         else:
                             os.rename(staged, dest)
                         return dest
@@ -7131,11 +7511,18 @@ class MainWindow(QMainWindow):
             return commit_copy()
 
         def skip_reparse_points(folder, names):
+            if is_canceled():
+                raise ArchiveExtractionCanceled()
             return [name for name in names if _is_reparse_point(os.path.join(folder, name))]
+
+        def copy_one(src, dst):
+            _copy_file_exclusive(src, dst, is_canceled)
 
         with tempfile.TemporaryDirectory(prefix='.seavo-copy-', dir=target_dir) as staging:
             staged = os.path.join(staging, 'copy')
-            shutil.copytree(source_path, staged, ignore=skip_reparse_points)
+            shutil.copytree(
+                source_path, staged, ignore=skip_reparse_points, copy_function=copy_one,
+            )
             return commit_copy(staged)
 
 
@@ -7232,40 +7619,71 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "错误", f"重命名失败: {str(e)}")
     
-    def add_to_zip(self, source_path):
-        """Create a ZIP archive, refusing to overwrite an existing file."""
-        try:
-            import zipfile
-
-            parent_dir = os.path.dirname(source_path)
-            base_name = os.path.basename(source_path)
-            while True:
-                zip_path, zip_name = self._create_unique_zip_path(parent_dir, base_name)
-                try:
-                    with zipfile.ZipFile(zip_path, 'x', zipfile.ZIP_DEFLATED) as zf:
+    def _build_zip_file(self, target_dir, base_name, sources, base_dir, is_canceled):
+        import zipfile
+        skipped = []
+        while True:
+            if is_canceled():
+                raise ArchiveExtractionCanceled()
+            zip_path, zip_name = self._create_unique_zip_path(target_dir, base_name)
+            try:
+                with zipfile.ZipFile(zip_path, 'x', zipfile.ZIP_DEFLATED) as zf:
+                    seen_arcnames = set()
+                    excluded_paths = {_path_identity(zip_path)}
+                    for source_path in sources:
                         self._write_path_to_zip(
                             zf,
                             source_path,
-                            parent_dir,
-                            excluded_paths={_path_identity(zip_path)},
-                            seen_arcnames=set(),
+                            base_dir,
+                            excluded_paths=excluded_paths,
+                            seen_arcnames=seen_arcnames,
+                            skipped=skipped,
+                            is_canceled=is_canceled,
                         )
-                    break
-                except FileExistsError:
-                    continue
-                except Exception:
-                    try:
-                        if os.path.exists(zip_path):
-                            os.remove(zip_path)
-                    except OSError:
-                        pass
-                    raise
-            self.statusBar().showMessage(f"已创建压缩包: {zip_name}")
-            push_undo = getattr(self, '_push_undo', None)
-            if callable(push_undo):
-                push_undo(_make_undo_create([zip_path], '创建压缩包'))
-        except Exception as e:
-            QMessageBox.warning(self, "错误", f"创建压缩包失败: {str(e)}")
+                return zip_path, zip_name, skipped
+            except FileExistsError:
+                continue
+            except Exception:
+                try:
+                    if os.path.exists(zip_path):
+                        os.remove(zip_path)
+                except OSError:
+                    pass
+                raise
+
+    def _finish_zip(self, result):
+        if result is None:
+            self.statusBar().showMessage('已取消压缩')
+            return
+        zip_path, zip_name, skipped = result
+        self.statusBar().showMessage(f"已创建压缩包: {zip_name}")
+        push_undo = getattr(self, '_push_undo', None)
+        if callable(push_undo):
+            push_undo(_make_undo_create([zip_path], '创建压缩包'))
+        if skipped:
+            names = '\n'.join('· ' + os.path.basename(path) for path in skipped[:8])
+            if len(skipped) > 8:
+                names += '\n… 等共 %d 项' % len(skipped)
+            QMessageBox.information(
+                self, '压缩包未包含全部文件',
+                '以下链接或指向别处的文件夹没有放进压缩包：\n' + names,
+            )
+
+    def add_to_zip(self, source_path):
+        """Create a ZIP archive, refusing to overwrite an existing file."""
+        parent_dir = os.path.dirname(source_path)
+        base_name = os.path.basename(source_path)
+        try:
+            result = _run_with_progress(
+                '正在压缩...',
+                lambda is_canceled: MainWindow._build_zip_file(
+                    self, parent_dir, base_name, [source_path], parent_dir, is_canceled,
+                ),
+            )
+        except Exception as error:
+            QMessageBox.warning(self, "错误", "创建压缩包失败: %s" % error)
+            return
+        MainWindow._finish_zip(self, result)
 
     def add_paths_to_zip(self, source_paths):
         """Create one ZIP archive for multiple paths without duplicates."""
@@ -7273,49 +7691,25 @@ class MainWindow(QMainWindow):
         if not valid_paths:
             QMessageBox.warning(self, "警告", "没有可压缩的文件或文件夹")
             return
-
+        parent_dirs = {os.path.dirname(path) for path in valid_paths}
+        if len(parent_dirs) == 1:
+            target_dir = parent_dirs.pop()
+            base_dir = target_dir
+        else:
+            common_path = os.path.commonpath(valid_paths)
+            base_dir = common_path if os.path.isdir(common_path) else os.path.dirname(common_path)
+            target_dir = base_dir
         try:
-            import zipfile
-
-            parent_dirs = {os.path.dirname(path) for path in valid_paths}
-            if len(parent_dirs) == 1:
-                target_dir = parent_dirs.pop()
-                base_dir = target_dir
-            else:
-                common_path = os.path.commonpath(valid_paths)
-                base_dir = common_path if os.path.isdir(common_path) else os.path.dirname(common_path)
-                target_dir = base_dir
-
-            while True:
-                zip_path, zip_name = self._create_unique_zip_path(target_dir, "选中文件")
-                try:
-                    with zipfile.ZipFile(zip_path, 'x', zipfile.ZIP_DEFLATED) as zf:
-                        seen_arcnames = set()
-                        excluded_paths = {_path_identity(zip_path)}
-                        for source_path in valid_paths:
-                            self._write_path_to_zip(
-                                zf,
-                                source_path,
-                                base_dir,
-                                excluded_paths=excluded_paths,
-                                seen_arcnames=seen_arcnames,
-                            )
-                    break
-                except FileExistsError:
-                    continue
-                except Exception:
-                    try:
-                        if os.path.exists(zip_path):
-                            os.remove(zip_path)
-                    except OSError:
-                        pass
-                    raise
-            self.statusBar().showMessage(f"已创建压缩包: {zip_name}")
-            push_undo = getattr(self, '_push_undo', None)
-            if callable(push_undo):
-                push_undo(_make_undo_create([zip_path], '创建压缩包'))
-        except Exception as e:
-            QMessageBox.warning(self, "错误", f"创建压缩包失败: {str(e)}")
+            result = _run_with_progress(
+                '正在压缩...',
+                lambda is_canceled: MainWindow._build_zip_file(
+                    self, target_dir, '选中文件', valid_paths, base_dir, is_canceled,
+                ),
+            )
+        except Exception as error:
+            QMessageBox.warning(self, "错误", "创建压缩包失败: %s" % error)
+            return
+        MainWindow._finish_zip(self, result)
 
 
     @staticmethod
@@ -7511,6 +7905,10 @@ class MainWindow(QMainWindow):
         try:
             if not file_paths:
                 return
+            file_paths = [
+                path for path in file_paths
+                if not any(_path_is_strict_descendant(path, other) for other in file_paths)
+            ]
             self._reset_preview()
             moved = 0
             skipped = []
@@ -7798,20 +8196,7 @@ class MainWindow(QMainWindow):
         self.preview_tab.setPlainText(content)
 
     def _preview_pdf(self, file_path):
-        if not PdfReader:
-            self.preview_tab.setPlainText('PDF文件预览功能需要安装PyPDF2库')
-            return
-        content = f'PDF文件: {os.path.basename(file_path)}\n\n'
-        try:
-            # PyPDF2 接收路径时可能延后关闭文件；显式管理流可避免 Windows 锁定源文件。
-            with open(file_path, 'rb') as stream:
-                reader = PdfReader(stream)
-                content += f'页数: {len(reader.pages)}\n\n'
-                for i, page in enumerate(reader.pages[:PREVIEW_PDF_PAGES]):
-                    content += f'第 {i+1} 页:\n{page.extract_text()}\n\n'
-        except Exception as e:
-            content += f'PDF读取错误: {str(e)}'
-        self.preview_tab.setPlainText(content)
+        self.preview_tab.setPlainText(_read_pdf_preview(file_path))
 
     def _get_preview_size(self):
         """获取预览区域可用尺寸"""
@@ -7946,106 +8331,10 @@ class MainWindow(QMainWindow):
             self.preview_tab.setPlainText(text)
 
     def _preview_excel(self, file_path, ext):
-        if ext in ('.xlsx', '.xlsm'):
-            is_macro = (ext == '.xlsm')
-            if not load_workbook:
-                self.preview_tab.setPlainText(
-                    ('Excel宏文件预览功能需要安装openpyxl库' if is_macro else 'Excel文件预览功能需要安装openpyxl库'))
-                return
-            content = (f'Excel宏文件: {os.path.basename(file_path)}\n\n' if is_macro
-                       else f'Excel文件: {os.path.basename(file_path)}\n\n')
-            workbook = None
-            try:
-                workbook = load_workbook(file_path, read_only=True, keep_vba=False)
-                for sheet_name in workbook.sheetnames[:PREVIEW_EXCEL_MAX_SHEETS]:
-                    content += f'工作表: {sheet_name}\n'
-                    worksheet = workbook[sheet_name]
-                    for row in worksheet.iter_rows(min_row=1, max_row=PREVIEW_EXCEL_MAX_ROWS,
-                                                   max_col=PREVIEW_EXCEL_MAX_COLUMNS, values_only=True):
-                        content += '\t'.join(str(cell) if cell is not None else '' for cell in row[:PREVIEW_EXCEL_MAX_COLUMNS]) + '\n'
-                    content += '\n'
-            except Exception as e:
-                content += (f'Excel宏文件读取错误: {str(e)}' if is_macro else f'Excel读取错误: {str(e)}')
-            finally:
-                if workbook is not None:
-                    try:
-                        workbook.close()
-                    except Exception:
-                        pass
-            self.preview_tab.setPlainText(content)
-        elif ext == '.xls':
-            if not xlrd:
-                self.preview_tab.setPlainText('Excel 97-2003文件预览功能需要安装xlrd库')
-                return
-            content = f'Excel文件(97-2003): {os.path.basename(file_path)}\n\n'
-            workbook = None
-            try:
-                workbook = xlrd.open_workbook(file_path)
-                for sheet_idx in range(min(workbook.nsheets, PREVIEW_EXCEL_MAX_SHEETS)):
-                    sheet = workbook.sheet_by_index(sheet_idx)
-                    content += f'工作表: {sheet.name}\n'
-                    max_rows = min(sheet.nrows, PREVIEW_EXCEL_MAX_ROWS)
-                    for row_idx in range(max_rows):
-                        row_data = [str(sheet.cell(row_idx, col_idx).value) for col_idx in range(min(sheet.ncols, PREVIEW_EXCEL_MAX_COLUMNS))]
-                        content += '\t'.join(row_data) + '\n'
-                    content += '\n'
-            except Exception as e:
-                content += f'Excel读取错误: {str(e)}'
-            finally:
-                if workbook is not None:
-                    try:
-                        workbook.release_resources()
-                    except Exception:
-                        pass
-            self.preview_tab.setPlainText(content)
+        self.preview_tab.setPlainText(_read_excel_preview(file_path, ext))
 
     def _preview_word(self, file_path, ext):
-        if ext == '.docx':
-            if not Document:
-                self.preview_tab.setPlainText('Word文件预览功能需要安装python-docx库')
-                return
-            content = f'Word文件: {os.path.basename(file_path)}\n\n'
-            try:
-                doc = Document(file_path)
-                for para in doc.paragraphs[:PREVIEW_DOCX_PARAGRAPHS]:
-                    content += para.text + '\n'
-            except Exception as e:
-                content += f'Word读取错误: {str(e)}'
-            self.preview_tab.setPlainText(content)
-        elif ext == '.doc':
-            if not olefile:
-                self.preview_tab.setPlainText('Word 97-2003文件预览功能需要安装olefile库')
-                return
-            content = f'Word文件(97-2003): {os.path.basename(file_path)}\n\n'
-            ole = None
-            stream = None
-            try:
-                if os.path.getsize(file_path) > 16 * 1024 * 1024:
-                    self.preview_tab.setPlainText(content + '文件较大，请用 Word 打开。')
-                    return
-                ole = olefile.OleFileIO(file_path)
-                if ole.exists('WordDocument'):
-                    stream = ole.openstream('WordDocument')
-                    data = stream.read(1024 * 1024)
-                    text_parts = [chr(b) for b in data if 32 <= b < 127 or b in (10, 13, 9)]
-                    text = ''.join(text_parts)
-                    lines = [l.strip() for l in text.split('\n') if l.strip()]
-                    content += '\n'.join(lines[:PREVIEW_DOC_LINES])
-            except Exception as e:
-                content += f'Word 97-2003读取错误: {str(e)}'
-            finally:
-                # 即使读取异常也要关闭句柄，否则文件被占用无法删除/重命名
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
-                if ole is not None:
-                    try:
-                        ole.close()
-                    except Exception:
-                        pass
-            self.preview_tab.setPlainText(content)
+        self.preview_tab.setPlainText(_read_word_preview(file_path, ext))
 
     def _preview_7z_disabled_hint(self, file_path):
         """在未授权 7-Zip 预览时显示说明，不探测工具也不读取压缩包。"""
@@ -8116,12 +8405,13 @@ class MainWindow(QMainWindow):
     def _reset_preview(self):
         """恢复预览区域到文本视图并清空，隐藏按钮与图片区域。"""
         self._cancel_pending_preview()
-        for attr in ('_video_thumb_thread', '_archive_preview_thread'):
+        for attr in ('_video_thumb_thread', '_archive_preview_thread', '_content_preview_thread'):
             thread = getattr(self, attr, None)
             if thread is not None:
                 setattr(self, attr, None)
                 self._safe_stop_thread(thread, wait=False)
         self._manual_preview_path = None
+        self._content_preview_path = None
         self.current_image_path = None
         self.current_video_path = None
         self.preview_button.hide()
@@ -8150,9 +8440,9 @@ class MainWindow(QMainWindow):
             elif ext in text_exts:
                 self._preview_text(file_path)
             elif ext == '.pdf':
-                self._preview_pdf(file_path)
+                self._start_content_preview(file_path, 'text', lambda path=file_path: _read_pdf_preview(path))
             elif ext in image_exts:
-                self._preview_image(file_path)
+                self._start_content_preview(file_path, 'image', lambda path=file_path: self._load_image_safe(path))
             elif ext in video_exts:
                 self._preview_video(file_path)
             elif ext in archive_exts:
@@ -8161,16 +8451,72 @@ class MainWindow(QMainWindow):
                 else:
                     self._preview_archive(file_path, ext)
             elif ext in ['.xlsx', '.xlsm', '.xls']:
-                self._preview_excel(file_path, ext)
+                self._start_content_preview(
+                    file_path, 'text', lambda path=file_path, kind=ext: _read_excel_preview(path, kind)
+                )
             elif ext in ['.docx', '.doc']:
-                self._preview_word(file_path, ext)
+                self._start_content_preview(
+                    file_path, 'text', lambda path=file_path, kind=ext: _read_word_preview(path, kind)
+                )
             elif ext not in ['.opj', '.dsn', '.sch', '.brd', '.dbk', '.dsnlck']:
                 self._preview_binary(file_path, ext)
             else:
-                self.preview_tab.setPlainText(f'该文件类型（{ext}）涉及加密，无法预览')
+                self.preview_tab.setPlainText(f'该文件类型（{ext}）不能预览，请用对应软件打开')
         except Exception as e:
             self.preview_tab.setPlainText(f'预览文件时出错: {str(e)}')
-    
+
+    def _start_content_preview(self, file_path, kind, reader):
+        old = getattr(self, '_content_preview_thread', None)
+        if old is not None:
+            self._safe_stop_thread(old, wait=False)
+        self._content_preview_path = file_path
+        self.preview_button.hide()
+        self.image_scroll_area.hide()
+        self.preview_tab.show()
+        self.preview_tab.setPlainText('正在读取...')
+        thread = PreviewReadThread(file_path, kind, reader, self)
+        self._content_preview_thread = thread
+        thread.result_ready.connect(self._on_content_preview_ready)
+        thread.start()
+
+    def _on_content_preview_ready(self, path, kind, payload):
+        thread = self.sender()
+        if thread is not getattr(self, '_content_preview_thread', None):
+            return
+        if path != getattr(self, '_content_preview_path', None):
+            return
+        self._content_preview_thread = None
+        self._safe_stop_thread(thread, wait=False)
+        if kind == 'error':
+            self.preview_tab.setPlainText('预览文件时出错: %s' % payload)
+            return
+        if kind == 'image':
+            self._apply_preview_image(path, payload)
+            return
+        self.preview_tab.show()
+        self.image_scroll_area.hide()
+        self.preview_tab.setPlainText(payload if isinstance(payload, str) else '')
+
+    def _apply_preview_image(self, file_path, image):
+        try:
+            if image is None or image.isNull():
+                self.preview_tab.show()
+                self.image_scroll_area.hide()
+                self.preview_tab.setPlainText(f'无法加载图片: {os.path.basename(file_path)}')
+                return
+            self.preview_tab.hide()
+            self.image_scroll_area.show()
+            scaled_image = self._scale_image(image)
+            self.image_label.setPixmap(QPixmap.fromImage(scaled_image))
+            self.image_label.setToolTip(
+                f'点击查看大图\n图片: {os.path.basename(file_path)}\n原始尺寸: {image.width()}x{image.height()}'
+            )
+            self.current_image_path = file_path
+        except Exception as error:
+            self.preview_tab.show()
+            self.image_scroll_area.hide()
+            self.preview_tab.setPlainText(f'图片预览错误: {error}')
+
     def extract_metadata(self, file_info):
         metadata = [
             f'文件名: {file_info.fileName()}',
@@ -8623,6 +8969,7 @@ class MainWindow(QMainWindow):
         about_text = (
             '<h3>SeavoExplorer - 主板项目文件浏览器</h3>'
             f'<p>版本 {APP_VERSION}</p>'
+            '<p>0.7.2 修正父子路径归档和大小写不同的回收站判断，文件号为 0 时仍可撤回。PDF、Excel、Word、图片、粘贴和压缩改在后台进行，大文件可中途取消。.xls 超过 8MB 不预览，视频预览默认不启用。更新在打不开旧进程时会停止。</p>'
             '<p>0.7.1 修复同名文件误撤回、目录副本残留、部分归档无法撤回和快捷访问保存误报。压缩包在后台预览，项目扫描完成后再定位，下载断点失效时会重新下载。</p>'
             '<p>0.7.0 修正默认「下载」快捷访问（不再指向用户主目录）、未启用时禁止解压 .rar/.7z、拒绝会逃出版本目录的自定义文件夹名，并按 Windows SDK 修正系统代理解析结构体；启动时会应用已保存的「显示隐藏文件」。0.6.10 修复双击快捷访问按钮反复打开资源管理器并卡死、不预览按钮慢速双击打开两次、双击后单击偶发失效，以及标签和占用分析入口双击重复触发；文档补充默认快捷访问说明。0.6.9 在「文件」和「设置」之间增加「编辑」菜单，文件树右键操作和撤回都放在这里；复制完整路径、复制相对路径只保留在编辑菜单。有快捷键的项只在名称后面显示按键。0.6.8 修复撤回未完成时可重试；'
             '并保留此前的占用分析、资源管理器选中、PAC/系统代理支持、无覆盖写入、ZIP 去重、更新回滚和正则风险检测。</p>'
@@ -8756,18 +9103,18 @@ class MainWindow(QMainWindow):
 </ul>
 
 <h3 style="color: #2980b9;">五、文件预览</h3>
-<p>单击文件树中的文件，下方预览区会自动显示内容：</p>
+<p>单击文本、PDF、Excel、Word 或图片后，下方预览区会显示内容。视频预览默认不启用，要看截图请单击「显示预览」，或在预览设置中启用。</p>
 <table border="1" cellpadding="4" cellspacing="0" style="border-collapse: collapse;">
 <tr style="background: #ecf0f1;"><th>文件类型</th><th>支持格式</th><th>说明</th></tr>
-<tr><td>文本文件</td><td>.txt .csv .log .bom .drc .rep .rpt .md .json .xml .html .htm .ini .cfg .py .spec .toml .yaml .yml</td><td>直接显示文本（UTF-8/GBK 自动识别，支持 BOM）。无扩展名的 .gitignore、.dockerignore、.editorconfig、.env.example、.gitattributes 按文件名走文本预览</td></tr>
+<tr><td>文本文件</td><td>.txt .csv .log .bom .drc .rep .rpt .md .json .xml .html .htm .ini .cfg .py .spec .toml .yaml .yml</td><td>显示文本（UTF-8/GBK 自动识别，支持 BOM）。超过 1MB 只显示开头。无扩展名的 .gitignore、.dockerignore、.editorconfig、.env.example、.gitattributes 按文本显示</td></tr>
 <tr><td>PDF 文件</td><td>.pdf</td><td>预览前 3 页文本</td></tr>
-<tr><td>Excel 文件</td><td>.xlsx .xlsm .xls</td><td>表格形式预览（最多 20 个工作表、每表 10 行和前 64 列）</td></tr>
-<tr><td>Word 文件</td><td>.docx .doc</td><td>文档内容预览</td></tr>
+<tr><td>Excel 文件</td><td>.xlsx .xlsm .xls</td><td>表格形式预览（最多 20 个工作表、每表 10 行和前 64 列）。.xls 超过 8MB 不预览</td></tr>
+<tr><td>Word 文件</td><td>.docx .doc</td><td>.docx 只显示前 20 段。.doc 只抽出其中的英文字符，中文请用 Word 打开</td></tr>
 <tr><td>图片文件</td><td>.jpg .jpeg .png .bmp .gif .tiff .tif .webp .svg .ico .jfif</td><td>缩略图预览，点击查看大图</td></tr>
-<tr><td>视频文件</td><td>.mp4 .avi .mov .mkv .flv .wmv .m4v .webm .mpg .mpeg .3gp</td><td>5 帧截图预览(10%/30%/50%/70%/90%)，点击放大后可逐帧切换(方向键/按钮)</td></tr>
+<tr><td>视频文件</td><td>.mp4 .avi .mov .mkv .flv .wmv .m4v .webm .mpg .mpeg .3gp</td><td>默认不启用。启用后显示 5 帧截图（10%/30%/50%/70%/90%）。未启用时请单击「显示预览」</td></tr>
 <tr><td>压缩包</td><td>.zip .rar .7z</td><td>树状结构显示内容（最多 5000 项；树文本约 200 万字符）</td></tr>
 </table>
-<p style="color: #7f8c8d;">加密工程文件（.opj .dsn .sch .brd .dbk .dsnlck）无法预览，会显示提示信息而非二进制内容；请用对应 EDA 软件打开。</p>
+<p style="color: #7f8c8d;">工程文件（.opj .dsn .sch .brd .dbk .dsnlck）不能预览，只显示提示。请用对应 EDA 软件打开。</p>
 <p><b>预览开关（降低卡顿）：</b>菜单 <b>设置 → 预览设置</b> 可按类型分别开关自动预览（文本/PDF/图片/视频/压缩包/表格/文档）。关闭某类后，点击该类文件不会立即读取，预览区改为显示一个 <b>显示预览</b> 按钮，需手动点击才加载——适合大文件或慢速磁盘。各类开关会被记住。</p>
 <p>压缩包在后台读取，预览最多列出 5000 项，树文本约 200 万字符后截断；Excel 预览最多显示 20 个工作表、每表 10 行和前 64 列。</p>
 
@@ -9003,7 +9350,7 @@ class MainWindow(QMainWindow):
         thread.start()
         dialog.exec_()
         # 对话框关闭后安全停止线程（超时挂入僵尸列表，绝不销毁运行中线程）
-        self._safe_stop_thread(thread, 3000)
+        self._safe_stop_thread(thread, wait=False)
 
     def _make_zoom_bar(self, image_label, dialog):
         """创建底部缩放控制栏:放大/缩小/重置 + 缩放比例显示。"""
@@ -9161,13 +9508,20 @@ def _wait_for_process_exit(pid, timeout_seconds=60):
     kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel32.WaitForSingleObject.restype = wintypes.DWORD
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.GetLastError.restype = wintypes.DWORD
+    if int(pid) > 0xFFFFFFFF:
+        return False
     handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
     if not handle:
-        return True
+        # 87 = 进程已不存在。拒绝访问不能当成已经退出。
+        if int(kernel32.GetLastError()) == 87:
+            return True
+        return False
+    timeout_ms = int(max(0, timeout_seconds) * 1000)
+    if timeout_ms > 0xFFFFFFFF:
+        timeout_ms = 0xFFFFFFFF
     try:
-        return kernel32.WaitForSingleObject(
-            handle, int(max(0, timeout_seconds) * 1000)
-        ) == WAIT_OBJECT_0
+        return kernel32.WaitForSingleObject(handle, timeout_ms) == WAIT_OBJECT_0
     finally:
         kernel32.CloseHandle(handle)
 
@@ -9226,12 +9580,22 @@ def _replace_executable(target, source, retries=5):
                 return True, ''
             last_error = 'ReplaceFileW 失败（错误码 %s）' % kernel32.GetLastError()
             if not os.path.exists(target):
+                restored = False
                 if os.path.isfile(backup_path):
                     try:
                         os.rename(backup_path, target)
+                        restored = True
                     except OSError as error:
                         return False, f'{last_error}，恢复原程序失败：{error}。备份：{backup_path}，更新文件：{new_path}'
-                return False, f'{last_error}。请检查原程序位置：{target}，更新文件：{new_path}'
+                if not restored:
+                    return False, f'{last_error}。请检查原程序位置：{target}，更新文件：{new_path}'
+                try:
+                    if os.path.exists(new_path):
+                        os.remove(new_path)
+                except OSError:
+                    pass
+                time.sleep(0.5)
+                continue
             if os.path.exists(backup_path):
                 backup_path = _unique_backup_path(target)
         if not backup_path:
@@ -9306,9 +9670,18 @@ def _run_update_mode(argv):
     if not os.path.isfile(target):
         _show_update_error('目标文件不存在：%s' % target, args.silent)
         return 1
+    if _is_reparse_point(target):
+        _show_update_error('目标是链接或重解析点，已停止更新：%s' % target, args.silent)
+        return 1
     expected_sha256 = args.sha256.strip().upper()
-    if args.pid <= 0 or not re.fullmatch(r'[0-9A-F]{64}', expected_sha256):
+    if (
+        args.pid <= 0 or args.pid > 0xFFFFFFFF
+        or not re.fullmatch(r'[0-9A-F]{64}', expected_sha256)
+    ):
         _show_update_error('缺少有效的更新校验摘要或原程序进程号', args.silent)
+        return 1
+    if args.wait_timeout < 0 or args.wait_timeout > (0xFFFFFFFF // 1000):
+        _show_update_error('等待时间无效', args.silent)
         return 1
     actual = _file_sha256(source)
     if actual != expected_sha256:

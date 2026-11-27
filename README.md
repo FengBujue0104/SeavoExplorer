@@ -1,6 +1,6 @@
 # SeavoExplorer 主板项目文件浏览器
 
-**版本 0.7.1**
+**版本 0.7.2**
 
 Windows 单文件版可从 [最新正式版本](https://github.com/FengBujue0104/SeavoExplorer/releases/latest) 下载。发布页同时提供独立 SHA-256 文件和 build manifest；下载后应核对附件中的哈希。
 
@@ -34,14 +34,14 @@ SeavoExplorer 是一个 Windows 桌面工具，用于浏览以 S/M 编号命名�
 
 | 文件类型 | 支持格式 | 说明 |
 |---------|---------|------|
-| 文本文件 | .txt .csv .log .bom .drc .rep .rpt .md .json .xml .html .htm .ini .cfg .py .spec .toml .yaml .yml | 直接显示文本（UTF-8/GBK 自动识别，支持 BOM）。无扩展名的 .gitignore、.dockerignore、.editorconfig、.env.example、.gitattributes 按文件名走文本预览 |
+| 文本文件 | .txt .csv .log .bom .drc .rep .rpt .md .json .xml .html .htm .ini .cfg .py .spec .toml .yaml .yml | 显示文本（UTF-8/GBK 自动识别，支持 BOM）。超过 1MB 只显示开头。无扩展名的 .gitignore、.dockerignore、.editorconfig、.env.example、.gitattributes 按文本显示 |
 | PDF 文件 | .pdf | 预览前 3 页文本 |
-| Excel 文件 | .xlsx .xlsm .xls | 表格预览（最多 20 个工作表、每表 10 行和前 64 列） |
-| Word 文件 | .docx .doc | 文档预览 |
+| Excel 文件 | .xlsx .xlsm .xls | 表格预览（最多 20 个工作表、每表 10 行和前 64 列）。.xls 超过 8MB 不预览 |
+| Word 文件 | .docx .doc | .docx 只显示前 20 段。.doc 只抽出其中的英文字符，中文请用 Word 打开 |
 | 图片文件 | .jpg .jpeg .png .bmp .gif .tiff .tif .webp .svg .ico .jfif | 缩略图 + 大图查看器 |
-| 视频文件 | .mp4 .avi .mov .mkv .flv .wmv .m4v .webm .mpg .mpeg .3gp | 5 帧截图（10%/30%/50%/70%/90% 位置），需 OpenCV |
+| 视频文件 | .mp4 .avi .mov .mkv .flv .wmv .m4v .webm .mpg .mpeg .3gp | 默认不启用。启用后显示 5 帧截图（10%/30%/50%/70%/90% 位置），需 OpenCV。未启用时请单击「显示预览」 |
 | 压缩包文件 | .zip .rar .7z | 树状结构展示 |
-| 工程文件 | .opj .dsn .sch .brd .dbk .dsnlck | 不直接解析，显示不可预览提示 |
+| 工程文件 | .opj .dsn .sch .brd .dbk .dsnlck | 不能预览，只显示提示 |
 
 > **预览开关**：在「设置 → 预览设置」中可按类型关闭自动预览；关闭后仍可对当前文件点击「显示预览」。RAR/7Z 的预览和解压都要在「7-Zip 路径设置」中显式启用并选择可信的官方 `7z.exe`，ZIP 不受该授权开关影响。 为避免大列表或大表格拖慢界面，压缩包预览最多列出 5000 项，树文本约 200 万字符后截断；Excel 预览最多显示 20 个工作表、每表 10 行和前 64 列。
 
@@ -64,6 +64,17 @@ SeavoExplorer 是一个 Windows 桌面工具，用于浏览以 S/M 编号命名�
 - 旧配置会在正常保存时自动迁移为统一路径格式
 - PDF、Excel、Word 和视频预览完成后会释放读取资源；重命名、归档或移入回收站前会清理当前预览，避免文件被 SeavoExplorer 占用
 - 「项目文件夹设置」默认窗口更大，路径表格至少显示四行
+
+#### 0.7.2 预览、撤回和更新修复
+
+- 同时归档父目录和其中的文件时，只移动父目录。回收站判断父子路径时不受大小写影响。
+- 文件号为 0 的磁盘上，撤回仍能认出原文件。
+- 打包时跳过链接和指向别处的文件夹，结束时列出未放入的项。属性读不到则停止这次打包。
+- PDF、Excel、Word、图片在后台读取。粘贴目录和创建压缩包可以取消，大文件每写一段就检查一次。
+- `.xls` 超过 8MB 不预览。`.doc` 只抽出其中的英文字符。视频预览默认不启用。
+- 自定义正则里，重复的组再套重复的组会被拒绝。只设置 `ALL_PROXY` 时，检查更新和下载会使用该代理。跳转后的地址只允许 http/https。
+- 保存配置失败时保留隐藏属性。更新替换失败但原程序已恢复时会再试。打不开旧进程时停止更新。
+- 回归测试 194 项（159 项产品测试 + 35 项构建发布工具测试）。
 
 #### 0.7.1 文件操作和更新修复
 
