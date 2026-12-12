@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -181,6 +182,40 @@ class PreviewResourceTests(unittest.TestCase):
 
 
 class ExclusiveFileCopyTests(unittest.TestCase):
+    def test_copy_and_zip_reject_changes_even_with_preserved_timestamp(self):
+        for mode in ('copy', 'zip'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                path = os.path.join(root, 'board.dsn')
+                with open(path, 'wb') as stream:
+                    stream.write(b'A' * (2 * 1024 * 1024))
+                before = os.stat(path)
+                calls = []
+
+                def check_cancel():
+                    calls.append(True)
+                    if len(calls) == 2:
+                        with open(path, 'r+b') as stream:
+                            stream.write(b'B' * (2 * 1024 * 1024))
+                        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    return False
+
+                with self.assertRaisesRegex(OSError, '变化'):
+                    if mode == 'copy':
+                        main._copy_file_exclusive(path, path + '.copy', check_cancel)
+                    else:
+                        stable_copy = main._copy_stable_content
+
+                        def changing_copy(source, destination, canceled, snapshot):
+                            stable_copy(source, destination, check_cancel, snapshot)
+
+                        with mock.patch.object(main, '_copy_stable_content', side_effect=changing_copy):
+                            main.MainWindow._build_zip_file(
+                                ZipCreationTests()._stub(), root, 'out', [path], root, lambda: False,
+                            )
+                self.assertFalse(os.path.exists(path + '.copy'))
+                self.assertFalse(os.path.exists(os.path.join(root, 'out.zip')))
+                self.assertFalse(any(name.endswith('.tmp') for name in os.listdir(root)))
+
     def test_existing_destination_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as root:
             source = os.path.join(root, 'source.txt')
@@ -195,6 +230,76 @@ class ExclusiveFileCopyTests(unittest.TestCase):
             self.assertFalse(any(name.endswith(".tmp") for name in os.listdir(root)))
 
 class PersistenceSafetyTests(unittest.TestCase):
+    def _instance(self, root):
+        window = SimpleNamespace(
+            CONFIG_FILE=os.path.join(root, 'settings.json'),
+            COMMENTS_FILE=os.path.join(root, 'comments.json'),
+            _pending_load_warnings=[], _get_default_quick_access_paths=lambda: [],
+            make_file_hidden=lambda path: None,
+        )
+        for name in ('_init_default_settings', '_backup_corrupt_file', 'safe_write_json', 'save_comments'):
+            setattr(window, name, getattr(main.MainWindow, name).__get__(window))
+        window.comments = main.MainWindow.load_comments(window)
+        main.MainWindow.load_settings(window)
+        return window
+
+    def test_two_windows_merge_independent_comments_and_reject_conflict(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(main.QMessageBox, 'warning'):
+            first, second = self._instance(root), self._instance(root)
+            board = os.path.join(root, 'S100')
+            card = os.path.join(root, 'M200')
+            first.comments[board] = 'first'
+            second.comments[card] = 'second'
+            self.assertTrue(first.save_comments())
+            self.assertTrue(second.save_comments())
+            self.assertEqual(second.comments, {board: 'first', card: 'second'})
+            first.comments[board] = 'new'
+            self.assertTrue(first.save_comments())
+            second.comments[board] = 'stale'
+            self.assertFalse(second.save_comments())
+            self.assertEqual(self._instance(root).comments, {board: 'new', card: 'second'})
+
+    def test_locked_or_stale_settings_cannot_overwrite(self):
+        with tempfile.TemporaryDirectory() as root:
+            first, second = self._instance(root), self._instance(root)
+            path = first.CONFIG_FILE
+            lock = main.QLockFile(path + '.lock')
+            self.assertTrue(lock.tryLock())
+            try:
+                self.assertFalse(first.safe_write_json(path, {}))
+            finally:
+                lock.unlock()
+            self.assertTrue(first.safe_write_json(path, {'wizard_shown': True}))
+            self.assertFalse(second.safe_write_json(path, {}))
+            self.assertTrue(self._instance(root).wizard_shown)
+
+    def test_wrong_json_shape_is_backed_up_before_recovery(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ('comments.json', 'settings.json'):
+                with open(os.path.join(root, name), 'wb') as stream:
+                    stream.write(b'[{"key":42}]')
+            window = self._instance(root)
+            self.assertEqual(len(window._pending_load_warnings), 2)
+            for path in (window.COMMENTS_FILE, window.CONFIG_FILE):
+                self.assertEqual(read_text(path + '.bak'), '[{"key":42}]')
+                self.assertFalse(os.path.exists(path))
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows 文件属性')
+    def test_failed_replace_preserves_readonly_json(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, 'settings.json')
+            with open(path, 'wb') as stream:
+                stream.write(b'{}')
+            os.chmod(path, stat.S_IREAD)
+            try:
+                with mock.patch.object(os, 'replace', side_effect=PermissionError('locked')):
+                    self.assertFalse(main.MainWindow.safe_write_json(mock.Mock(), path, {'new': True}))
+                self.assertTrue(os.stat(path).st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+                self.assertEqual(read_text(path), '{}')
+                self.assertEqual(os.listdir(root), ['settings.json'])
+            finally:
+                os.chmod(path, stat.S_IWRITE)
+
     def test_comments_save_is_blocked_after_read_failure(self):
         stub = SimpleNamespace(_comments_load_failed=True, comments={'a': 'b'})
         stub.safe_write_json = mock.Mock(return_value=True)
@@ -414,6 +519,12 @@ class SaveFileVersionTests(unittest.TestCase):
             messages = status.showMessage.call_args_list
             self.assertTrue(messages)
             return messages[-1].args[0], set(os.listdir(root))
+
+    def test_version_sort_ignores_case_of_name_suffix_and_extension(self):
+        today = time.strftime('%Y%m%d')
+        message, filenames = self._save_version_with_files([f'BOARD_{today}C.DSN'])
+        self.assertIn(f'board_{today}d.dsn', filenames)
+        self.assertIn(f'board_{today}d.dsn', message)
 
     def test_only_c_version_continues_with_d(self):
         today = time.strftime('%Y%m%d')
@@ -793,6 +904,27 @@ class TerminalSafetyTests(unittest.TestCase):
 
 
 class RecycleSafetyTests(unittest.TestCase):
+    def test_replaced_path_during_delete_prompt_is_not_recycled(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, 'board.dsn')
+            with open(path, 'wb') as stream:
+                stream.write(b'original')
+
+            def replace_target(parent, title, prompt, *args):
+                self.assertIn(path, prompt)
+                os.rename(path, path + '.bak')
+                with open(path, 'wb') as stream:
+                    stream.write(b'new')
+                return main.QMessageBox.Yes
+
+            backend = mock.Mock()
+            with mock.patch.object(main.QMessageBox, 'question', side_effect=replace_target), \
+                    mock.patch.object(main.QMessageBox, 'warning'), \
+                    mock.patch.object(main, '_load_strict_recycle_backend', return_value=backend):
+                self.assertFalse(main.MainWindow._move_paths_to_recycle(SimpleNamespace(), [path]))
+            backend.assert_not_called()
+            self.assertEqual(read_text(path), 'new')
+
     def test_backend_failure_never_deletes_source(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
             path = os.path.join(root, 'keep.txt')
@@ -1054,6 +1186,85 @@ class PreviewButtonFlowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = main.QApplication.instance() or main.QApplication([])
 
+    def test_busy_preview_runs_only_latest_waiting_request(self):
+        class Window(main.MainWindow):
+            def __init__(self):
+                main.QMainWindow.__init__(self)
+                self._zombie_threads = []
+                self.preview_tab = mock.Mock()
+                self.preview_button = mock.Mock()
+                self.image_scroll_area = mock.Mock()
+
+        window = Window()
+        gate = threading.Event()
+        skipped = mock.Mock(return_value='skipped')
+        try:
+            for name in ('first', 'second'):
+                window._start_content_preview(name, 'text', lambda: gate.wait(5))
+            window._start_content_preview('third', 'text', skipped)
+            window._start_content_preview('last', 'text', lambda: 'latest')
+            self.assertEqual(len(window._zombie_threads), 2)
+            self.assertIsNone(window._content_preview_thread)
+            gate.set()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                if window.preview_tab.setPlainText.call_args == mock.call('latest'):
+                    break
+                time.sleep(0.005)
+            skipped.assert_not_called()
+            window.preview_tab.setPlainText.assert_called_with('latest')
+        finally:
+            gate.set()
+            window._queued_content_preview = None
+            for worker in window.findChildren(main.PreviewReadThread):
+                worker.wait(5000)
+            window.deleteLater()
+
+    def test_close_waits_for_busy_text_preview(self):
+        class Window(main.MainWindow):
+            def __init__(self):
+                main.QMainWindow.__init__(self)
+                self._zombie_threads = []
+                self._closing_pending = False
+                self.preview_tab = mock.Mock()
+                self.preview_button = mock.Mock()
+                self.image_scroll_area = mock.Mock()
+                self._close_largest_files_progress = mock.Mock()
+
+        window = Window()
+        gate = threading.Event()
+        started = threading.Event()
+
+        def slow_reader(path):
+            started.set()
+            gate.wait(5)
+            return 'obsolete'
+
+        window._read_text_preview = slow_reader
+        window._preview_text('busy.txt')
+        worker = window._content_preview_thread
+        try:
+            self.assertTrue(started.wait(2))
+            with mock.patch.object(main.QTimer, 'singleShot') as retry:
+                self.assertFalse(window.close())
+                retry.assert_called_once()
+            self.assertTrue(worker.isInterruptionRequested())
+            self.assertIn(worker, window._zombie_threads)
+            self.assertIsNone(window._content_preview_thread)
+        finally:
+            gate.set()
+            worker.wait(5000)
+            self.app.processEvents()
+            window.deleteLater()
+
+    def test_close_timeout_can_cancel_pending_update(self):
+        window = SimpleNamespace(_close_retry_count=30, _pending_update_command=['update'], close=mock.Mock())
+        with mock.patch.object(main.QMessageBox, 'question', return_value=main.QMessageBox.No):
+            main.MainWindow._retry_close(window)
+        self.assertIsNone(window._pending_update_command)
+        window.close.assert_not_called()
+
     def test_delayed_disabled_preview_preserves_button_target(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
             path = os.path.join(root, 'preview.txt')
@@ -1164,6 +1375,37 @@ class PreviewButtonFlowTests(unittest.TestCase):
 
 
 class UpdateDownloadSafetyTests(unittest.TestCase):
+    def test_confirmation_uses_final_exe_path_and_can_decline(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, 'update')
+            with open(path + '.exe', 'wb') as stream:
+                stream.write(b'original')
+            with mock.patch.object(main.QFileDialog, 'getSaveFileName', return_value=(path, '')), \
+                    mock.patch.object(main.QMessageBox, 'question', return_value=main.QMessageBox.No) as ask:
+                self.assertIsNone(main.MainWindow._choose_update_destination(mock.Mock(), path))
+                self.assertIn(path + '.exe', ask.call_args.args[2])
+                ask.return_value = main.QMessageBox.Yes
+                dest, snapshot = main.MainWindow._choose_update_destination(mock.Mock(), path)
+            self.assertEqual(dest, path + '.exe')
+            self.assertEqual(snapshot, main._created_snapshot(dest))
+
+    def test_download_does_not_overwrite_new_or_changed_file(self):
+        for existed in (False, True):
+            with self.subTest(existed=existed), tempfile.TemporaryDirectory() as root:
+                path = os.path.join(root, 'update.exe')
+                if existed:
+                    with open(path, 'wb') as stream:
+                        stream.write(b'old')
+                thread = main.UpdateDownloadThread('https://example.invalid', path,
+                                                   destination_snapshot=main._created_snapshot(path))
+                with open(thread.part_path, 'wb') as stream:
+                    stream.write(b'download')
+                with open(path, 'wb') as stream:
+                    stream.write(b'changed')
+                with self.assertRaises(OSError):
+                    thread._commit_download()
+                self.assertEqual(read_text(path), 'changed')
+
     def test_invalid_resume_restarts_as_full_download(self):
         for status in (206, 416):
             with self.subTest(status=status), tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
@@ -1630,6 +1872,12 @@ class RegexSafetyRegressionTests(unittest.TestCase):
 
 
 class TextPreviewEncodingTests(unittest.TestCase):
+    def test_incomplete_multibyte_tail_is_not_decoded_as_another_encoding(self):
+        for encoding in ('utf-8-sig', 'utf-8', 'gbk', 'utf-16', 'utf-32'):
+            with self.subTest(encoding=encoding):
+                data = '中文末'.encode(encoding)[:-1]
+                self.assertEqual(main._decode_text_bytes(data, truncated=True), '中文')
+
     def test_utf8_and_gbk_round_trip(self):
         text = '项目文件说明'
         self.assertEqual(main._decode_text_bytes(text.encode('utf-8')), text)
@@ -1652,31 +1900,16 @@ class TextPreviewEncodingTests(unittest.TestCase):
         self.assertEqual(main._decode_text_bytes(text.encode('utf-8')), text)
 
     def test_preview_text_strips_bom_and_reports_truncation(self):
-        class PreviewTab(object):
-            def __init__(self):
-                self.value = None
-
-            def setPlainText(self, value):
-                self.value = value
-
-        class Stub(object):
-            def __init__(self):
-                self.preview_tab = PreviewTab()
-
-            def format_file_size(self, size):
-                return main.MainWindow.format_file_size(self, size)
-
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, 'bom.txt')
             with open(path, 'w', encoding='utf-8-sig') as stream:
                 stream.write('中文')
-            stub = Stub()
-            main.MainWindow._preview_text(stub, path)
-            self.assertEqual(stub.preview_tab.value, '中文')
+            reader = main.MainWindow._read_text_preview
+            self.assertEqual(reader(path), '中文')
 
             with mock.patch.object(main.os.path, 'getsize', return_value=2 * 1024 * 1024):
-                main.MainWindow._preview_text(stub, path)
-            self.assertIn('文件过大', stub.preview_tab.value)
+                content = reader(path)
+            self.assertIn('文件过大', content)
 
 
 class ZipCreationTests(unittest.TestCase):
@@ -1688,6 +1921,15 @@ class ZipCreationTests(unittest.TestCase):
         stub._create_unique_zip_path = main.MainWindow._create_unique_zip_path.__get__(stub)
         stub._write_path_to_zip = main.MainWindow._write_path_to_zip.__get__(stub)
         return stub
+
+    def test_unreadable_directory_aborts_and_removes_incomplete_zip(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = os.path.join(root, 'tree')
+            os.mkdir(source)
+            with mock.patch.object(os, 'scandir', side_effect=PermissionError('denied')):
+                with self.assertRaises(PermissionError):
+                    main.MainWindow._build_zip_file(self._stub(), root, 'out', [source], root, lambda: False)
+            self.assertEqual(os.listdir(root), ['tree'])
 
     def test_directory_entries_are_unique(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1931,6 +2173,43 @@ class OccupancyAnalysisTests(unittest.TestCase):
 
 
 class UndoActionTests(unittest.TestCase):
+    def test_rename_retargets_descendants_but_not_similar_sibling(self):
+        window = self._window()
+        old, new = r'C:\data\old', r'C:\data\renamed'
+        child = os.path.join(old, 'S100')
+        sibling = old + 'er'
+        window.comments = {child: 'keep', sibling: 'unrelated'}
+        window.pinned_folders = [child, sibling]
+        window.hidden_folders = [os.path.join(child, 'M200')]
+        window.last_project_path = child
+        window.quick_access_paths = [('quick', child, True)]
+        window._refresh_quick_access_toolbar = mock.Mock()
+        window._retarget_persisted_path(old, new)
+        moved = os.path.join(new, 'S100')
+        self.assertEqual(window.comments, {moved: 'keep', sibling: 'unrelated'})
+        self.assertEqual(window.pinned_folders, [moved, sibling])
+        self.assertEqual(window.last_project_path, moved)
+        self.assertEqual(window.hidden_folders, [os.path.join(moved, 'M200')])
+        self.assertEqual(window.quick_access_paths, [('quick', moved, True)])
+        window._retarget_persisted_path(new, old)
+        self.assertEqual(window.comments[child], 'keep')
+
+    def test_same_size_edit_with_restored_mtime_requires_confirmation(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, 'board.dsn')
+            with open(path, 'wb') as stream:
+                stream.write(b'old')
+            before = os.stat(path)
+            record = main._make_undo_create([path])
+            with open(path, 'r+b') as stream:
+                stream.write(b'new')
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            confirm = mock.Mock(return_value=False)
+            recycle = mock.Mock()
+            main._apply_undo_create_paths([path], recycle, record['identities'], record['states'], confirm)
+            confirm.assert_called_once_with(path, False)
+            recycle.assert_not_called()
+
     @classmethod
     def setUpClass(cls):
         cls.app = main.QApplication.instance() or main.QApplication([])
@@ -2093,6 +2372,89 @@ class UndoActionTests(unittest.TestCase):
             self.assertEqual(len(window._undo_stack), 1)
             self.assertEqual(window._undo_stack[0]['current'], bottom_current)
             warning_final.assert_not_called()
+
+    def test_modified_file_and_directory_need_confirmation(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            folder = os.path.join(root, 'copy')
+            os.mkdir(folder)
+            target = os.path.join(root, 'version.txt')
+            with open(target, 'wb') as stream:
+                stream.write(b'old')
+            window = self._window()
+            window._push_undo(main._make_undo_create([target, folder]))
+            with open(target, 'ab') as stream:
+                stream.write(b' changes')
+            with open(os.path.join(folder, 'new.txt'), 'wb') as stream:
+                stream.write(b'new')
+            with mock.patch.object(main, '_load_strict_recycle_backend'), \
+                    mock.patch.object(main, '_send_path_to_recycle_strict') as recycle, \
+                    mock.patch.object(main.QMessageBox, 'question', return_value=main.QMessageBox.No) as ask:
+                self.assertFalse(window.undo_last_action())
+                self.assertEqual(ask.call_count, 2)
+                recycle.assert_not_called()
+                self.assertEqual(window._undo_stack[-1]['paths'], [target, folder])
+                ask.return_value = main.QMessageBox.Yes
+                self.assertTrue(window.undo_last_action())
+                self.assertEqual(recycle.call_count, 2)
+
+    def test_replacement_during_confirmation_is_not_recycled(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = os.path.join(root, 'copy')
+            os.mkdir(folder)
+            record = main._make_undo_create([folder])
+
+            def replace(path, directory):
+                os.rename(path, path + '.old')
+                os.mkdir(path)
+                return True
+
+            recycle = mock.Mock()
+            main._apply_undo_create_paths([folder], recycle, record['identities'], record['states'], replace)
+            recycle.assert_not_called()
+
+    def test_batch_paste_records_identity_before_next_copy(self):
+        with tempfile.TemporaryDirectory() as root:
+            window = self._window()
+            window._get_clipboard_source_paths = lambda: ['first', 'second']
+            first = os.path.join(root, 'first')
+
+            def copy(source, target, is_canceled):
+                if source == 'second':
+                    os.rename(first, first + '.original')
+                    with open(first, 'wb') as stream:
+                        stream.write(b'unrelated')
+                dest = os.path.join(target, source)
+                with open(dest, 'wb') as stream:
+                    stream.write(b'copy')
+                return dest
+
+            window._paste_single = copy
+            with mock.patch.object(main, '_run_with_progress', side_effect=lambda title, work: work(lambda: False)):
+                main.MainWindow.paste_copy(window, root)
+            record = window._undo_stack[-1]
+            self.assertFalse(main._identity_matches(first, record['identities'][first]))
+
+    def test_archive_records_identity_before_next_move(self):
+        with tempfile.TemporaryDirectory() as root:
+            window = self._window()
+            sources = [os.path.join(root, name) for name in ('first', 'second')]
+            for path in sources:
+                with open(path, 'wb') as stream:
+                    stream.write(b'copy')
+            first = os.path.join(root, 'old', 'first')
+            rename = os.rename
+
+            def move(source, dest):
+                if source == sources[1]:
+                    rename(first, first + '.original')
+                    with open(first, 'wb') as stream:
+                        stream.write(b'unrelated')
+                rename(source, dest)
+
+            with mock.patch.object(os, 'rename', side_effect=move):
+                main.MainWindow.archive_to_old_folder(window, sources)
+            record = window._undo_stack[-1]
+            self.assertFalse(main._identity_matches(first, record['identities'][first]))
 
     def test_undo_create_uses_recycle_backend(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
@@ -2360,6 +2722,21 @@ class UndoActionTests(unittest.TestCase):
 
 
 class FolderThreadErrorTests(unittest.TestCase):
+    def test_deep_project_scan_avoids_recursion_limit(self):
+        worker = main.FolderScanThread([], True, {})
+        results = []
+        def entries(path):
+            if path.endswith('S100'):
+                return []
+            return ['sub'] if path.count(os.sep) < 1100 else ['S100']
+
+        with mock.patch.object(main, '_is_reparse_point', return_value=False), \
+                mock.patch.object(os.path, 'isdir', return_value=True), \
+                mock.patch.object(os, 'listdir', side_effect=entries), \
+                mock.patch.object(main, '_path_identity', side_effect=lambda path: path):
+            worker._scan_directory('root', 'test', results, [])
+        self.assertEqual([item[0] for item in results], [100])
+
     @classmethod
     def setUpClass(cls):
         cls.app = main.QApplication.instance() or main.QApplication([])
@@ -2528,6 +2905,42 @@ class ClipboardPrecedenceTests(unittest.TestCase):
 
 
 class UserFlowRegressionTests(unittest.TestCase):
+    def test_splitter_rejects_oversized_values(self):
+        window = SimpleNamespace(splitter_sizes=[2 ** 40, 1], splitter=mock.Mock())
+        main.MainWindow._restore_splitter_sizes(window)
+        window.splitter.setSizes.assert_not_called()
+
+    def test_hidden_tree_and_foreign_selection_cannot_target_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            previous = os.path.join(root, 'S100')
+            current = os.path.join(root, 'S200')
+            os.mkdir(previous)
+            os.mkdir(current)
+            window = SimpleNamespace(current_folder=current, file_tree=mock.Mock(),
+                                     file_model=mock.Mock(), paste_copy=mock.Mock(), move_to_recycle=mock.Mock())
+            for name in ('_get_selected_file_paths', '_get_primary_selected_file_path'):
+                setattr(window, name, getattr(main.MainWindow, name).__get__(window))
+            window.file_tree.selectionModel().selectedRows.return_value = [mock.Mock()]
+            window.file_model.filePath.return_value = previous
+            window.file_tree.isHidden.return_value = False
+            self.assertIsNone(window._get_primary_selected_file_path())
+            main.MainWindow._edit_move_to_recycle(window)
+            window.move_to_recycle.assert_not_called()
+            main.MainWindow.paste_to_selected_target(window)
+            window.paste_copy.assert_called_once_with(current)
+            window.file_tree.isHidden.return_value = True
+            window.file_model.filePath.return_value = os.path.join(current, 'file')
+            self.assertFalse(main.MainWindow.paste_to_selected_target(window))
+            self.assertIsNone(window._get_primary_selected_file_path())
+
+    def test_closing_search_invalidates_queued_results(self):
+        window = SimpleNamespace(_search_token=42, search_results_list=mock.Mock(),
+                                 search_status_label=mock.Mock(), search_results_panel=mock.Mock(),
+                                 file_tree=mock.Mock())
+        main.MainWindow._close_search_results(window)
+        main.MainWindow._on_search_error(window, 42, 'stale')
+        window.search_status_label.setText.assert_called_once_with('')
+
     def test_quick_access_save_failure_leaves_previous_items(self):
         original = [('old', 'old folder', False)]
         window = SimpleNamespace(quick_access_paths=original, settings=[], include_subfolders=False,

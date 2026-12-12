@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import http.client
 import hashlib
+from PyQt5.QtCore import QLockFile
 import urllib.error
 import urllib.request
 from collections import namedtuple
@@ -811,6 +812,10 @@ def _object_identity(path):
         info = os.lstat(path)
     except OSError:
         return None
+    return _identity_from_stat(info)
+
+
+def _identity_from_stat(info):
     created = getattr(info, 'st_birthtime_ns', info.st_ctime_ns) if sys.platform == 'win32' else None
     if info.st_ino:
         return ('ino', info.st_dev, info.st_ino, created)
@@ -828,16 +833,44 @@ def _make_undo_rename(current_path, original_path, label='重命名'):
     }
 
 
-def _make_undo_create(paths, label='创建的文件'):
+def _created_snapshot(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None, None
+    return _identity_from_stat(info), (stat.S_ISDIR(info.st_mode), info.st_size, info.st_mtime_ns)
+
+
+def _undo_snapshot(path):
+    identity, state = _created_snapshot(path)
+    if identity is None:
+        return None, None
+    digest = None
+    if not state[0] and state[1] <= 1024 * 1024 and not _is_reparse_point(path):
+        try:
+            with open(path, 'rb') as source:
+                data = source.read(state[1] + 1)
+            if len(data) == state[1] and _created_snapshot(path) == (identity, state):
+                digest = hashlib.sha256(data).digest()
+        except OSError:
+            pass
+    return identity, state + (digest,)
+
+
+def _make_undo_create(paths, label='创建的文件', snapshots=None):
     paths = [path for path in paths if path]
+    if snapshots is None:
+        snapshots = {path: _undo_snapshot(path) for path in paths}
     return {'kind': 'create', 'paths': paths, 'label': label,
-            'identities': {path: _object_identity(path) for path in paths}}
+            'identities': {path: snapshots[path][0] for path in paths},
+            'states': {path: snapshots[path][1] for path in paths}}
 
 
-def _make_undo_move(pairs, label='移动'):
+def _make_undo_move(pairs, label='移动', identities=None):
     pairs = [(original, current) for original, current in pairs if original and current]
-    return {'kind': 'move', 'pairs': pairs, 'label': label,
-            'identities': {current: _object_identity(current) for _, current in pairs}}
+    if identities is None:
+        identities = {current: _object_identity(current) for _, current in pairs}
+    return {'kind': 'move', 'pairs': pairs, 'label': label, 'identities': identities}
 
 
 def _undo_rename_possible(current, original, identity):
@@ -857,19 +890,28 @@ def _apply_undo_rename(current, original):
     return original
 
 
-def _apply_undo_create_paths(paths, recycle_fn, identities):
+def _apply_undo_create_paths(paths, recycle_fn, identities, states, confirm):
     successes = []
     errors = []
+    declined = []
     for path in paths:
-        if not _identity_matches(path, identities.get(path)):
+        identity, state = _undo_snapshot(path)
+        if identity is None or identity != identities.get(path):
             errors.append((path, '文件已不存在或已被替换，未撤回'))
             continue
+        if state[-1] is None or state != states.get(path):
+            if not confirm(path, state[0]):
+                declined.append(path)
+                continue
+            if _undo_snapshot(path) != (identity, state):
+                errors.append((path, '确认期间目标已变化，未撤回'))
+                continue
         try:
             recycle_fn(path)
             successes.append(path)
         except Exception as error:
             errors.append((path, str(error)))
-    return successes, errors
+    return successes, errors, declined
 
 
 def _path_in_list(paths, path):
@@ -961,6 +1003,34 @@ def _bind_label_click(widget, handler):
     widget.mouseDoubleClickEvent = _ignore_double_click
 
 
+def _copy_stable_content(path, destination, is_canceled, snapshot):
+    identity, state = snapshot
+    if identity is None or state[0]:
+        raise OSError(f'无法读取源文件：{path}')
+    digests = []
+    for writing in (True, False):
+        digest = hashlib.sha256()
+        remaining = state[1]
+        with open(path, 'rb') as source:
+            while remaining:
+                if is_canceled and is_canceled():
+                    raise ArchiveExtractionCanceled()
+                chunk = source.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                digest.update(chunk)
+                if writing:
+                    destination.write(chunk)
+            if remaining or source.read(1) or _created_snapshot(path) != snapshot:
+                raise OSError(f'读取期间源文件发生变化，请重试：{path}')
+        digests.append(digest.digest())
+    if digests[0] != digests[1]:
+        raise OSError(f'源文件内容已变化，请重试：{path}')
+    if is_canceled and is_canceled():
+        raise ArchiveExtractionCanceled()
+
+
 def _copy_file_exclusive(source_path, destination_path, is_canceled=None):
     """Copy a file to an exact candidate without overwriting it.
 
@@ -977,18 +1047,14 @@ def _copy_file_exclusive(source_path, destination_path, is_canceled=None):
     try:
         stream = os.fdopen(fd, 'wb')
         fd = None
-        with open(source_path, 'rb') as source:
-            while True:
-                if is_canceled is not None and is_canceled():
-                    raise ArchiveExtractionCanceled()
-                chunk = source.read(1024 * 1024)
-                if not chunk:
-                    break
-                stream.write(chunk)
+        snapshot = _created_snapshot(source_path)
+        _copy_stable_content(source_path, stream, is_canceled, snapshot)
         stream.flush()
         os.fsync(stream.fileno())
         stream.close()
         stream = None
+        if _created_snapshot(source_path) != snapshot:
+            raise OSError(f'提交前源文件发生变化，请重试：{source_path}')
         try:
             os.rename(temporary, destination_path)
         except OSError as error:
@@ -1016,16 +1082,11 @@ def _write_zip_member(zf, file_path, arcname, is_canceled=None):
     import zipfile
     if is_canceled is not None and is_canceled():
         raise ArchiveExtractionCanceled()
+    snapshot = _created_snapshot(file_path)
     info = zipfile.ZipInfo.from_file(file_path, arcname)
     info.compress_type = zf.compression
-    with zf.open(info, 'w') as dest, open(file_path, 'rb') as source:
-        while True:
-            if is_canceled is not None and is_canceled():
-                raise ArchiveExtractionCanceled()
-            chunk = source.read(1024 * 1024)
-            if not chunk:
-                break
-            dest.write(chunk)
+    with zf.open(info, 'w') as dest:
+        _copy_stable_content(file_path, dest, is_canceled, snapshot)
 
 
 def _dedupe_zip_source_paths(paths):
@@ -1055,6 +1116,43 @@ def _dedupe_zip_source_paths(paths):
         if not covered:
             result.append(candidate)
     return result
+
+
+def _read_sidecar(path):
+    try:
+        with open(path, 'rb') as stream:
+            return stream.read()
+    except FileNotFoundError:
+        return None
+
+
+def _parse_comments(raw):
+    if raw is None:
+        return {}
+    data = json.loads(raw.decode('utf-8-sig'))
+    if not isinstance(data, dict) or any(
+        not path.strip() or not isinstance(value, str) for path, value in data.items()
+    ):
+        raise ValueError('注释应为路径到文本的映射')
+    return _normalize_comments_map(data)
+
+
+def _merge_comments(base, local, remote):
+    def index(mapping):
+        return {_path_identity(path): (path, value) for path, value in mapping.items()}
+
+    original, edited, merged = map(index, (base, local, remote))
+    for key in original.keys() | edited.keys():
+        before, after = original.get(key), edited.get(key)
+        if before == after:
+            continue
+        if merged.get(key) not in (before, after):
+            raise ValueError('同一项目的注释已被其他窗口修改，请重新打开后核对。')
+        if after is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = after
+    return dict(merged.values())
 
 
 def _normalize_comments_map(comments):
@@ -1107,36 +1205,40 @@ def _text_looks_like_gbk_mojibake(text):
     return suspicious >= 1 and suspicious >= len(visible) * _TEXT_MOJIBAKE_MIN_RATIO
 
 
-def _decode_text_bytes(raw):
+def _decode_text_bytes(raw, truncated=False):
     """按 BOM + UTF-8/GBK 启发式解码文本预览字节。
 
     没有一种固定顺序对所有文件都正确：UTF-8 字节可能恰好是合法 GBK，
     GBK 字节也可能恰好是合法 UTF-8。这里先用 BOM，再优先 UTF-8；只有当
     UTF-8 结果明显像 GBK 乱码、且 GBK 结果含中文时才回退 GBK。
     """
+    def decode(encoding, errors='strict'):
+        decoder = codecs.getincrementaldecoder(encoding)(errors=errors)
+        return decoder.decode(raw, final=not truncated)
+
     if raw.startswith(codecs.BOM_UTF32_LE) or raw.startswith(codecs.BOM_UTF32_BE):
-        return raw.decode('utf-32')
+        return decode('utf-32')
     if raw.startswith(codecs.BOM_UTF8):
-        return raw.decode('utf-8-sig')
+        return decode('utf-8-sig')
     if raw.startswith(codecs.BOM_UTF16_LE) or raw.startswith(codecs.BOM_UTF16_BE):
-        return raw.decode('utf-16')
+        return decode('utf-16')
     try:
-        utf8_text = raw.decode('utf-8')
+        utf8_text = decode('utf-8')
     except UnicodeDecodeError:
         utf8_text = None
     if utf8_text is not None:
         if not _text_has_cjk(utf8_text) and _text_looks_like_gbk_mojibake(utf8_text):
             try:
-                gbk_text = raw.decode('gbk')
+                gbk_text = decode('gbk')
             except UnicodeDecodeError:
                 return utf8_text
             if _text_has_cjk(gbk_text):
                 return gbk_text
         return utf8_text
     try:
-        return raw.decode('gbk')
+        return decode('gbk')
     except UnicodeDecodeError:
-        return raw.decode('utf-8', errors='replace')
+        return decode('utf-8', errors='replace')
 
 
 # Windows 文件属性
@@ -2476,10 +2578,11 @@ class UpdateDownloadThread(QThread):
     MAX_READ_STALLS = 5        # 连续无数据超时上限（约 15s 无数据则交给外层重试）
     MAX_RETRIES = 3
 
-    def __init__(self, url, save_path, expected_size=0, expected_sha256='', parent=None):
+    def __init__(self, url, save_path, expected_size=0, expected_sha256='', parent=None, destination_snapshot=None):
         super().__init__(parent)
         self.url = url
         self.save_path = save_path
+        self.destination_snapshot = destination_snapshot
         self.expected_size = int(expected_size or 0)
         self.expected_sha256 = (expected_sha256 or '').strip().lower()
         # 临时文件绑定 URL 指纹：不同 URL 的下载绝不复用同一个 .part，
@@ -2649,15 +2752,23 @@ class UpdateDownloadThread(QThread):
             if self.isInterruptionRequested():
                 self.download_canceled.emit(self.part_path, downloaded)
                 return False
-            if os.path.exists(self.save_path):
-                try:
-                    os.chmod(self.save_path, stat.S_IWRITE | stat.S_IREAD)
-                except OSError:
-                    pass
-            os.replace(self.part_path, self.save_path)
+            self._commit_download()
             self.progress_changed.emit(downloaded, total, 0.0, -1, resumed, attempt)
             self.download_completed.emit(self.save_path)
             return True
+
+    def _commit_download(self):
+        if self.destination_snapshot is not None:
+            if self.destination_snapshot[0] is None:
+                if sys.platform == 'win32':
+                    os.rename(self.part_path, self.save_path)
+                else:
+                    os.link(self.part_path, self.save_path)
+                    os.unlink(self.part_path)
+                return
+            if _created_snapshot(self.save_path) != self.destination_snapshot:
+                raise OSError('下载期间目标文件已变化，未覆盖，请重新选择保存位置。')
+        os.replace(self.part_path, self.save_path)
 
     def run(self):
         last_error = None
@@ -3138,6 +3249,13 @@ class FolderScanThread(QThread):
 
     def _scan_directory(self, directory, dir_name, motherboard_folders, daughterboard_folders):
         """扫描单个目录，收集匹配的项目文件夹"""
+        pending = [directory]
+        while pending and not self.isInterruptionRequested():
+            children = []
+            self._scan_level(pending.pop(), dir_name, motherboard_folders, daughterboard_folders, children)
+            pending.extend(reversed(children))
+
+    def _scan_level(self, directory, dir_name, motherboard_folders, daughterboard_folders, children):
         directory_key = _path_identity(directory)
         if not directory_key or directory_key in self._scan_visited:
             return
@@ -3167,7 +3285,7 @@ class FolderScanThread(QThread):
                             internal_comment = _get_path_mapping_value(self.comments, item_path, folder_comment)
                             daughterboard_folders.append((number, item_path, number_text, internal_comment, dir_name))
                     if self.include_subfolders:
-                        self._scan_directory(item_path, dir_name, motherboard_folders, daughterboard_folders)
+                        children.append(item_path)
         except Exception as e:
             if not self.isInterruptionRequested():
                 self.scan_progress.emit(f"扫描目录 {directory} 时出错: {str(e)}")
@@ -4511,7 +4629,8 @@ class WizardDialog(QDialog):
             <li><b>编辑菜单 → 复制完整路径 / 复制相对路径</b>：复制为纯文本；项目列表右键另有「复制路径」</li>
             <li><b>Ctrl+Z / 撤回</b>：撤回最近一次重命名、粘贴副本、保存版本、创建压缩包或归档到 old/</li>
             <li><b>占用分析</b>：列出当前项目最大的文件，双击即可在资源管理器中定位</li>
-            <li>复制、保存版本和 ZIP 创建采用无覆盖提交；多选压缩会合并父子关系并排除输出 ZIP 自身</li>
+            <li>搜索时双击结果回到文件树，再执行复制、重命名或删除。切换项目后需重新选择文件。</li>
+            <li>复制、保存版本和 ZIP 创建不会覆盖已有文件。校验时会再次读取源文件，请等操作完成后再修改。</li>
             <li><b>Delete</b>：移入回收站</li>
             <li>右键还可“添加到 zip 压缩包”“智能解压”</li>
             </ul>
@@ -4912,10 +5031,10 @@ class MainWindow(QMainWindow):
             if not (isinstance(sizes, (list, tuple)) and len(sizes) == 2):
                 return
             sizes = [int(v) for v in sizes]
-            if any(v < 0 for v in sizes) or sum(sizes) <= 0:
+            if any(v < 0 for v in sizes) or not 0 < sum(sizes) <= 2147483647:
                 return
             self.splitter.setSizes(sizes)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return
 
     def create_menu(self):
@@ -5028,7 +5147,7 @@ class MainWindow(QMainWindow):
         ext = os.path.splitext(file_path)[1].lower() if file_path else ''
         current_folder = getattr(self, 'current_folder', None)
         has_folder = bool(current_folder) and os.path.exists(current_folder)
-        can_paste = self._has_pasteable_clipboard() and (single or (count == 0 and has_folder))
+        can_paste = not self.file_tree.isHidden() and self._has_pasteable_clipboard() and (single or (count == 0 and has_folder))
         enabled = {
             self.edit_copy_action: count > 0,
             self.edit_copy_full_action: count > 0,
@@ -5091,6 +5210,8 @@ class MainWindow(QMainWindow):
             self.add_to_zip(selected_paths[0])
 
     def _edit_paste_copy(self):
+        if self.file_tree.isHidden():
+            return
         selected_paths = self._get_selected_file_paths()
         if len(selected_paths) > 1:
             return
@@ -5231,11 +5352,25 @@ class MainWindow(QMainWindow):
     def load_settings(self):
         self._init_default_settings()
         self._settings_load_failed = False
-        if not os.path.exists(self.CONFIG_FILE):
-            return self.project_paths
+        self._settings_base = None
         try:
-            with open(self.CONFIG_FILE, 'r', encoding='utf-8') as f:
-                config_data = json.load(f)
+            self._settings_base = _read_sidecar(self.CONFIG_FILE)
+            if self._settings_base is None:
+                return self.project_paths
+            config_data = json.loads(self._settings_base.decode('utf-8-sig'))
+            if not isinstance(config_data, dict):
+                raise ValueError('配置应为对象')
+            for key in ('project_paths', 'quick_access_paths'):
+                entries = config_data.get(key, [])
+                if not isinstance(entries, list) or any(
+                    not isinstance(entry, list) or len(entry) < 2 or not isinstance(entry[1], str)
+                    for entry in entries
+                ):
+                    raise ValueError('路径配置格式错误')
+            for key in ('pinned_folders', 'hidden_folders'):
+                entries = config_data.get(key, [])
+                if not isinstance(entries, list) or not all(isinstance(path, str) for path in entries):
+                    raise ValueError('项目列表格式错误')
         except (json.JSONDecodeError, ValueError):
             # 配置损坏：备份后用默认值，并提示用户，避免静默丢失全部配置
             bak = self._backup_corrupt_file(self.CONFIG_FILE)
@@ -5336,35 +5471,41 @@ class MainWindow(QMainWindow):
         base_name = os.path.basename(file_path)
         tmp_path = ''
         original_attrs = None
+        lock = QLockFile(file_path + '.lock')
+        self._save_error = ''
         try:
             os.makedirs(directory, exist_ok=True)
-            if os.path.exists(file_path):
-                try:
-                    os.chmod(file_path, stat.S_IWRITE | stat.S_IREAD)
-                    if sys.platform == 'win32':
-                        get_attributes = ctypes.windll.kernel32.GetFileAttributesW
-                        get_attributes.argtypes = [ctypes.c_wchar_p]
-                        get_attributes.restype = ctypes.c_uint32
-                        current = get_attributes(str(file_path))
-                        if current != 0xFFFFFFFF:
-                            original_attrs = int(current)
-                            cleared = original_attrs & ~FILE_ATTRIBUTE_READONLY
-                            if cleared == 0:
-                                cleared = FILE_ATTRIBUTE_NORMAL | (original_attrs & FILE_ATTRIBUTE_HIDDEN)
-                            ctypes.windll.kernel32.SetFileAttributesW(str(file_path), cleared)
-                except Exception:
-                    pass
+            if not lock.tryLock(250):
+                raise OSError('其他窗口正在保存或目录不可写，请稍后重试。')
+            is_settings = file_path == getattr(self, 'CONFIG_FILE', None)
+            is_comments = file_path == getattr(self, 'COMMENTS_FILE', None)
+            if is_settings and _read_sidecar(file_path) != self._settings_base:
+                raise ValueError('配置已被其他窗口修改，未覆盖。请重新打开后再编辑。')
+            if is_comments:
+                remote = _parse_comments(_read_sidecar(file_path))
+                data = _merge_comments(self._comments_base, data, remote)
+            payload = json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8')
             fd, tmp_path = tempfile.mkstemp(
                 prefix='.' + base_name + '.', suffix='.tmp', dir=directory
             )
-            os.close(fd)
-            with open(tmp_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if sys.platform == 'win32' and os.path.exists(file_path):
+                attrs = os.stat(file_path).st_file_attributes
+                if attrs & FILE_ATTRIBUTE_READONLY:
+                    original_attrs = attrs
+                    os.chmod(file_path, stat.S_IWRITE | stat.S_IREAD)
             os.replace(tmp_path, file_path)
             tmp_path = ''
-        except Exception:
+            if is_settings:
+                self._settings_base = payload
+            if is_comments:
+                self.comments = data
+                self._comments_base = dict(data)
+        except Exception as error:
+            self._save_error = str(error)
             if original_attrs is not None:
                 try:
                     ctypes.windll.kernel32.SetFileAttributesW(str(file_path), original_attrs)
@@ -5372,6 +5513,8 @@ class MainWindow(QMainWindow):
                     pass
             return False
         finally:
+            if lock.isLocked():
+                lock.unlock()
             if tmp_path:
                 try:
                     if os.path.exists(tmp_path):
@@ -5432,7 +5575,7 @@ class MainWindow(QMainWindow):
             if self.safe_write_json(self.CONFIG_FILE, config_data):
                 return True
             else:
-                QMessageBox.critical(self, '错误', '保存设置失败')
+                QMessageBox.critical(self, '错误', '保存设置失败：' + getattr(self, '_save_error', ''))
                 return False
         except Exception as e:
             QMessageBox.critical(self, '错误', f'保存设置失败: {str(e)}')
@@ -5441,7 +5584,14 @@ class MainWindow(QMainWindow):
     def _backup_corrupt_file(self, file_path):
         """将损坏的配置/注释文件改名备份为 .bak（旧备份存在时改用时间戳后缀，不覆盖上次备份），
         避免被下次保存静默覆盖。返回备份路径或 None"""
+        lock = QLockFile(file_path + '.lock')
         try:
+            if not lock.tryLock(250):
+                return None
+            is_config = file_path == getattr(self, 'CONFIG_FILE', None)
+            expected = self._settings_base if is_config else self._comments_raw
+            if _read_sidecar(file_path) != expected:
+                return None
             if not os.path.exists(file_path):
                 return None
             bak = file_path + '.bak'
@@ -5458,18 +5608,22 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             os.rename(file_path, bak)
+            if is_config:
+                self._settings_base = None
             return bak
         except Exception:
             return None
+        finally:
+            if lock.isLocked():
+                lock.unlock()
 
     def load_comments(self):
         """Load project comments, preserving an unreadable source file."""
-        if not os.path.exists(self.COMMENTS_FILE):
-            self._comments_load_failed = False
-            return {}
+        self._comments_base = {}
         try:
-            with open(self.COMMENTS_FILE, 'r', encoding='utf-8') as f:
-                loaded = _normalize_comments_map(json.load(f))
+            self._comments_raw = _read_sidecar(self.COMMENTS_FILE)
+            loaded = _parse_comments(self._comments_raw)
+            self._comments_base = dict(loaded)
             self._comments_load_failed = False
             return loaded
         except (json.JSONDecodeError, ValueError):
@@ -5491,7 +5645,7 @@ class MainWindow(QMainWindow):
         self.comments = _normalize_comments_map(self.comments)
         if self.safe_write_json(self.COMMENTS_FILE, self.comments):
             return True
-        QMessageBox.warning(self, '警告', '保存注释失败，但不影响程序使用')
+        QMessageBox.warning(self, '警告', '保存注释失败：' + getattr(self, '_save_error', ''))
         return False
     
 
@@ -5718,6 +5872,7 @@ class MainWindow(QMainWindow):
         self._reset_preview()
         self.metadata_tab.clear()
         self.current_folder = path
+        self.file_tree.selectionModel().clear()
         self.file_model.setRootPath(path)
         self.file_tree.setRootIndex(self.file_model.index(path))
         self.new_structure_btn.setEnabled(False)
@@ -5729,6 +5884,8 @@ class MainWindow(QMainWindow):
         self._set_search_bar_enabled(True)
 
     def _get_selected_file_paths(self):
+        if self.file_tree.isHidden() or not self.current_folder:
+            return []
         selection_model = self.file_tree.selectionModel()
         if not selection_model:
             return []
@@ -5738,12 +5895,15 @@ class MainWindow(QMainWindow):
         for index in selection_model.selectedRows(0):
             file_path = self.file_model.filePath(index)
             normalized_path = _path_identity(file_path)
-            if os.path.exists(file_path) and normalized_path not in seen:
+            if (_path_is_strict_descendant(file_path, self.current_folder)
+                    and normalized_path not in seen and os.path.exists(file_path)):
                 seen.add(normalized_path)
                 paths.append(file_path)
         return paths
 
     def _get_primary_selected_file_path(self):
+        if self.file_tree.isHidden() or not self.current_folder:
+            return None
         selected_paths = self._get_selected_file_paths()
         if selected_paths:
             return selected_paths[0]
@@ -5751,7 +5911,7 @@ class MainWindow(QMainWindow):
         current_index = self.file_tree.currentIndex()
         if current_index.isValid():
             file_path = self.file_model.filePath(current_index)
-            if os.path.exists(file_path):
+            if _path_is_strict_descendant(file_path, self.current_folder) and os.path.exists(file_path):
                 return file_path
         return None
 
@@ -5948,49 +6108,61 @@ class MainWindow(QMainWindow):
             action.setEnabled(False)
 
     def _retarget_persisted_path(self, old_path, new_path):
+        def retarget(path):
+            if _same_path(path, old_path):
+                return new_path
+            if _path_is_strict_descendant(path, old_path):
+                return os.path.join(new_path, os.path.relpath(path, old_path))
+            return path
+
         comments = getattr(self, 'comments', None)
         if isinstance(comments, dict):
-            old_comment = _get_path_mapping_value(comments, old_path)
-            if old_comment is not None:
-                self.comments = {
-                    path: comment for path, comment in comments.items()
-                    if not _same_path(path, old_path)
-                }
-                self.comments[_normalize_persisted_path(new_path)] = old_comment
+            updated = {_normalize_persisted_path(retarget(path)): value for path, value in comments.items()}
+            if len({_path_identity(path) for path in updated}) != len(comments):
+                QMessageBox.warning(self, '注释冲突', '新路径已有注释，已保留原注释记录，请手动核对。')
+            elif updated != comments:
+                self.comments = updated
                 save_comments = getattr(self, 'save_comments', None)
                 if callable(save_comments):
                     save_comments()
         settings_changed = False
-        pinned = getattr(self, 'pinned_folders', None)
-        if isinstance(pinned, list) and _path_in_list(pinned, old_path):
-            self.pinned_folders = [
-                new_path if _same_path(path, old_path) else path for path in pinned
-            ]
-            settings_changed = True
-        hidden = getattr(self, 'hidden_folders', None)
-        if isinstance(hidden, list) and _path_in_list(hidden, old_path):
-            self.hidden_folders = [
-                new_path if _same_path(path, old_path) else path for path in hidden
-            ]
-            settings_changed = True
-        if _same_path(getattr(self, 'last_project_path', None), old_path):
-            self.last_project_path = new_path
-            settings_changed = True
+        for attr in ('pinned_folders', 'hidden_folders', 'settings', 'quick_access_paths'):
+            paths = getattr(self, attr, None)
+            if not isinstance(paths, list):
+                continue
+            if attr in ('settings', 'quick_access_paths'):
+                updated = [(item[0], retarget(item[1]), *item[2:]) for item in paths]
+            else:
+                updated = [retarget(path) for path in paths]
+            if updated != paths:
+                setattr(self, attr, updated)
+                settings_changed = True
+                if attr == 'quick_access_paths':
+                    self._refresh_quick_access_toolbar()
+        for attr in ('last_project_path', 'default_new_project_folder'):
+            path = getattr(self, attr, None)
+            updated = retarget(path)
+            if updated != path:
+                setattr(self, attr, updated)
+                settings_changed = True
         save_settings = getattr(self, 'save_settings_to_file', None)
         if settings_changed and callable(save_settings):
             save_settings(getattr(self, 'settings', None), getattr(self, 'include_subfolders', False))
-        if _same_path(old_path, getattr(self, 'current_folder', None)):
-            self.current_folder = new_path
+        current = getattr(self, 'current_folder', None)
+        updated_root = retarget(current)
+        if updated_root != current:
+            self.current_folder = updated_root
             file_model = getattr(self, 'file_model', None)
             file_tree = getattr(self, 'file_tree', None)
             if file_model is not None and hasattr(file_model, 'setRootPath'):
-                file_model.setRootPath(new_path)
+                file_model.setRootPath(updated_root)
             if file_tree is not None and file_model is not None and hasattr(file_tree, 'setRootIndex'):
-                file_tree.setRootIndex(file_model.index(new_path))
+                file_tree.selectionModel().clear()
+                file_tree.setRootIndex(file_model.index(updated_root))
             update_status = getattr(self, '_update_folder_status_bar', None)
             if callable(update_status):
                 update_status()
-            self._breadcrumb_path = new_path
+            self._breadcrumb_path = updated_root
             rebuild = getattr(self, '_rebuild_breadcrumb', None)
             if callable(rebuild):
                 rebuild()
@@ -6078,7 +6250,16 @@ class MainWindow(QMainWindow):
             def recycle_fn(path, _backend=backend):
                 _send_path_to_recycle_strict(path, backend=_backend)
 
-            successes, errors = _apply_undo_create_paths(record.get('paths') or [], recycle_fn, identities)
+            def confirm(path, directory):
+                reason = '该目录可能包含后来新增或修改的文件。' if directory else '文件已修改或无法确认内容未变。'
+                return QMessageBox.question(
+                    self, '确认撤回', f'{reason}\n{path}\n\n仍要将其移入回收站吗？',
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                ) == QMessageBox.Yes
+
+            successes, errors, declined = _apply_undo_create_paths(
+                record.get('paths') or [], recycle_fn, identities, record.get('states', {}), confirm,
+            )
             if successes:
                 self.statusBar().showMessage(
                     '已撤回%s，%d 项已移入回收站' % (label, len(successes))
@@ -6093,7 +6274,7 @@ class MainWindow(QMainWindow):
                     '部分撤回失败' if successes else '无法撤回',
                     details,
                 )
-            retry_paths = [
+            retry_paths = declined + [
                 path for path, _message in errors
                 if _identity_matches(path, identities.get(path))
             ]
@@ -6113,6 +6294,8 @@ class MainWindow(QMainWindow):
         return False
 
     def paste_to_selected_target(self):
+        if self.file_tree.isHidden():
+            return False
         target = self.current_folder
         selected_paths = self._get_selected_file_paths()
         if len(selected_paths) == 1:
@@ -6172,7 +6355,10 @@ class MainWindow(QMainWindow):
         if folder_arcname not in seen_arcnames:
             seen_arcnames.add(folder_arcname)
             zf.writestr(folder_arcname, '')
-        for root, dirs, files in os.walk(source_path):
+        def fail_walk(error):
+            raise error
+
+        for root, dirs, files in os.walk(source_path, onerror=fail_walk):
             if is_canceled():
                 raise ArchiveExtractionCanceled()
             kept_dirs = []
@@ -6235,13 +6421,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, '警告', '没有可移入回收站的文件或文件夹')
             return False
 
+        identities = {path: _object_identity(path) for path in valid_paths}
         if len(valid_paths) == 1:
             prompt = (
-                f'确定将以下项目移入回收站？\n\n{os.path.basename(valid_paths[0])}'
+                f'确定将以下项目移入回收站？\n\n{valid_paths[0]}'
                 '\n\n若该位置不支持回收站，操作会失败并保留原文件。'
             )
         else:
-            names = '\n'.join('· ' + os.path.basename(p) for p in valid_paths[:10])
+            names = '\n'.join('· ' + path for path in valid_paths[:10])
             if len(valid_paths) > 10:
                 names += f'\n… 等共 {len(valid_paths)} 个项目'
             prompt = (
@@ -6269,6 +6456,9 @@ class MainWindow(QMainWindow):
         failures = []
         for path in valid_paths:
             try:
+                if not _identity_matches(path, identities[path]):
+                    failures.append((path, '确认期间目标已变化或无法核实，未移入回收站'))
+                    continue
                 _send_path_to_recycle_strict(path, backend=backend)
                 successes.append(path)
             except OSError as e:
@@ -6381,6 +6571,8 @@ class MainWindow(QMainWindow):
             if thread in self._zombie_threads:
                 self._zombie_threads.remove(thread)
                 thread.deleteLater()
+                if isinstance(thread, PreviewReadThread) and getattr(self, '_queued_content_preview', None):
+                    QTimer.singleShot(0, self._resume_content_preview)
 
         thread.finished.connect(cleanup, Qt.QueuedConnection)
         if not thread.isRunning():
@@ -6417,13 +6609,17 @@ class MainWindow(QMainWindow):
         return False
 
     def _retry_close(self):
-        """等待后台线程结束后重试关闭窗口；重试超过上限（约 30 秒）后强制退出，避免窗口永远无法关闭。"""
         self._closing_pending = False
         self._close_retry_count = getattr(self, '_close_retry_count', 0) + 1
         if self._close_retry_count > 30:
-            self._pending_update_command = None
-            QMessageBox.warning(self, '退出', '后台任务长时间未结束，将强制退出。\n未完成的下载/扫描操作可能丢失。')
-            os._exit(0)
+            self._close_retry_count = 0
+            answer = QMessageBox.question(
+                self, '退出', '后台任务仍在结束中。是否继续等待？\n选择“否”将取消本次退出和待安装的更新。',
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+            )
+            if answer != QMessageBox.Yes:
+                self._pending_update_command = None
+                return
         self.close()
 
     def load_filtered_folders_async(self):
@@ -6488,7 +6684,11 @@ class MainWindow(QMainWindow):
             self._safe_stop_thread(update_thread, wait=False)
             self.update_download_thread = None
         # 其余线程统一处理
+        self._cancel_pending_preview()
+        self._queued_content_preview = None
+        self._content_preview_path = None
         _signal_map = {
+            '_content_preview_thread': ('result_ready',),
             '_stats_thread': ('stats_ready', 'stats_error'),
             '_search_thread': ('search_ready', 'search_error'),
             'scan_thread': ('scan_completed', 'scan_progress'),
@@ -6751,6 +6951,7 @@ class MainWindow(QMainWindow):
                 self.pinned_folders = [path for path in self.pinned_folders if not _same_path(path, folder_path)]
             if _same_path(folder_path, self.current_folder):
                 self.current_folder = None
+                self.file_tree.selectionModel().clear()
                 self.file_model.setRootPath('')
                 self.file_tree.setRootIndex(QModelIndex())
                 self._reset_preview()
@@ -7095,6 +7296,9 @@ class MainWindow(QMainWindow):
         exts = self._search_exts_for_combo()
         mtime_after = self._search_mtime_after()
         # 切到结果面板
+        self.file_tree.selectionModel().clear()
+        self._reset_preview()
+        self.metadata_tab.clear()
         self.file_tree.hide()
         self.search_results_panel.show()
         self.search_results_list.clear()
@@ -7141,7 +7345,7 @@ class MainWindow(QMainWindow):
     def _on_search_result_double_clicked(self, item):
         """双击结果：回显文件树，逐级展开父链并定位到该文件。"""
         full = item.data(Qt.UserRole)
-        if not full or not os.path.exists(full):
+        if not _path_is_strict_descendant(full, self.current_folder) or not os.path.exists(full):
             return
         # 回到文件树（关闭结果面板会 show file_tree）
         self._close_search_results()
@@ -7182,6 +7386,7 @@ class MainWindow(QMainWindow):
 
     def _close_search_results(self):
         """关闭结果面板，回显文件树。断开信号并等待线程结束，避免无效搜索浪费 CPU。"""
+        self._search_token += 1
         t = getattr(self, '_search_thread', None)
         if t is not None:
             # 断开信号：让在跑线程的结果静默丢弃，无需改 token 影响后续搜索
@@ -7209,6 +7414,7 @@ class MainWindow(QMainWindow):
         if not (folder_path and os.path.exists(folder_path)):
             return
         self.current_folder = folder_path
+        self.file_tree.selectionModel().clear()
         self.file_model.setRootPath(folder_path)
         self.file_tree.setRootIndex(self.file_model.index(folder_path))
         self._reset_preview()
@@ -7434,6 +7640,7 @@ class MainWindow(QMainWindow):
 
         # 目标目录：若 target_path 是目录则用它，否则用其所在目录
         target_dir = target_path if os.path.isdir(target_path) else os.path.dirname(target_path)
+        snapshots = {}
 
         def work(is_canceled):
             created_now = []
@@ -7444,6 +7651,7 @@ class MainWindow(QMainWindow):
                 try:
                     dest = self._paste_single(source, target_dir, is_canceled=is_canceled)
                     if dest:
+                        snapshots[dest] = _undo_snapshot(dest)
                         created_now.append(dest)
                 except ArchiveExtractionCanceled:
                     return created_now, errors_now, True
@@ -7462,7 +7670,7 @@ class MainWindow(QMainWindow):
         created, errors, canceled = result
         push_undo = getattr(self, '_push_undo', None)
         if callable(push_undo) and created:
-            push_undo(_make_undo_create(created, '粘贴副本'))
+            push_undo(_make_undo_create(created, '粘贴副本', snapshots))
 
         if errors:
             QMessageBox.warning(self, "错误", "粘贴副本失败:\n" + "\n".join(errors))
@@ -7544,17 +7752,16 @@ class MainWindow(QMainWindow):
             base_name = os.path.splitext(os.path.basename(file_path))[0]
             ext = os.path.splitext(file_path)[1]
             # 若文件名末尾已有 _YYYYMMDD 或 _YYYYMMDD[a-z]{1,2} 后缀，剥离它避免重复
-            date_match = re.search(r'_\d{8}[a-z]{0,2}$', base_name)
+            date_match = re.search(r'_\d{8}[a-zA-Z]{0,2}$', base_name)
             if date_match:
                 base_name = base_name[:date_match.start()]
             today = time.strftime('%Y%m%d')
-            # 查找当天已有的版本；版本号只允许无后缀、单个小写字母或双小写字母后缀。
             # 只取最大后缀的下一个，避免目录中只有 c 时重新生成无后缀/a/b。
             existing_suffix_ranks = []
-            version_prefix = base_name + '_' + today
-            for f in os.listdir(dir_name):
-                stem = os.path.splitext(f)[0]
-                if not f.endswith(ext) or not stem.startswith(version_prefix):
+            version_prefix = (base_name + '_' + today).casefold()
+            for filename in os.listdir(dir_name):
+                stem, extension = os.path.splitext(filename.casefold())
+                if extension != ext.casefold() or not stem.startswith(version_prefix):
                     continue
                 rank = _version_rank_from_suffix(stem[len(version_prefix):])
                 if rank is not None:
@@ -7572,10 +7779,17 @@ class MainWindow(QMainWindow):
                 candidate_path = os.path.join(dir_name, candidate)
                 if os.path.exists(candidate_path):
                     continue
+                def save_copy(is_canceled, destination=candidate_path):
+                    _copy_file_exclusive(file_path, destination, is_canceled)
+                    return _make_undo_create([destination], '保存版本')
+
                 try:
-                    _copy_file_exclusive(file_path, candidate_path)
+                    undo_record = _run_with_progress('正在保存并校验版本...', save_copy)
                 except FileExistsError:
                     continue
+                if undo_record is None:
+                    self.statusBar().showMessage('已取消保存版本')
+                    return
                 new_path = candidate_path
                 new_name = candidate
                 break
@@ -7585,7 +7799,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f'已保存版本: {new_name}')
             push_undo = getattr(self, '_push_undo', None)
             if callable(push_undo):
-                push_undo(_make_undo_create([new_path], '保存版本'))
+                push_undo(undo_record)
         except Exception as e:
             QMessageBox.warning(self, '错误', f'保存版本失败: {str(e)}')
 
@@ -7627,7 +7841,11 @@ class MainWindow(QMainWindow):
                 raise ArchiveExtractionCanceled()
             zip_path, zip_name = self._create_unique_zip_path(target_dir, base_name)
             try:
-                with zipfile.ZipFile(zip_path, 'x', zipfile.ZIP_DEFLATED) as zf:
+                archive = zipfile.ZipFile(zip_path, 'x', zipfile.ZIP_DEFLATED)
+            except FileExistsError:
+                continue
+            try:
+                with archive as zf:
                     seen_arcnames = set()
                     excluded_paths = {_path_identity(zip_path)}
                     for source_path in sources:
@@ -7640,9 +7858,7 @@ class MainWindow(QMainWindow):
                             skipped=skipped,
                             is_canceled=is_canceled,
                         )
-                return zip_path, zip_name, skipped
-            except FileExistsError:
-                continue
+                return zip_path, zip_name, skipped, _make_undo_create([zip_path], '创建压缩包')
             except Exception:
                 try:
                     if os.path.exists(zip_path):
@@ -7655,11 +7871,11 @@ class MainWindow(QMainWindow):
         if result is None:
             self.statusBar().showMessage('已取消压缩')
             return
-        zip_path, zip_name, skipped = result
+        zip_path, zip_name, skipped, undo_record = result
         self.statusBar().showMessage(f"已创建压缩包: {zip_name}")
         push_undo = getattr(self, '_push_undo', None)
         if callable(push_undo):
-            push_undo(_make_undo_create([zip_path], '创建压缩包'))
+            push_undo(undo_record)
         if skipped:
             names = '\n'.join('· ' + os.path.basename(path) for path in skipped[:8])
             if len(skipped) > 8:
@@ -7902,6 +8118,7 @@ class MainWindow(QMainWindow):
         """将选中文件/文件夹移入各自目录下的 old 文件夹。
         支持跨目录多选，每个文件各自移入自己目录下的 old/。"""
         moved_pairs = []
+        moved_identities = {}
         try:
             if not file_paths:
                 return
@@ -7941,6 +8158,7 @@ class MainWindow(QMainWindow):
                         continue
                     try:
                         os.rename(file_path, candidate)
+                        moved_identities[candidate] = _object_identity(candidate)
                         moved_path = candidate
                         break
                     except OSError as error:
@@ -7965,7 +8183,7 @@ class MainWindow(QMainWindow):
         finally:
             push_undo = getattr(self, '_push_undo', None)
             if moved_pairs and callable(push_undo):
-                push_undo(_make_undo_move(moved_pairs, '归档到 old/'))
+                push_undo(_make_undo_move(moved_pairs, '归档到 old/', moved_identities))
 
     def move_to_recycle(self, file_path):
         """移入回收站"""
@@ -8182,18 +8400,22 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, '错误', f'创建子文件夹失败: {str(e)}')
     
     def _preview_text(self, file_path):
+        self._start_content_preview(file_path, 'text', lambda: self._read_text_preview(file_path))
+
+    @staticmethod
+    def _read_text_preview(file_path):
         # 大文件只读前 PREVIEW_TEXT_LIMIT 字节,避免一次性读全文导致界面卡顿
         PREVIEW_TEXT_LIMIT = 1 * 1024 * 1024  # 1 MB
         file_size = os.path.getsize(file_path)
         truncated = file_size > PREVIEW_TEXT_LIMIT
-        read_limit = PREVIEW_TEXT_LIMIT + 4 if truncated else file_size
+        read_limit = min(PREVIEW_TEXT_LIMIT, file_size)
         with open(file_path, 'rb') as stream:
             raw = stream.read(read_limit)
-        content = _decode_text_bytes(raw)
+        content = _decode_text_bytes(raw, truncated=truncated)
         if truncated:
             content = content[:PREVIEW_TEXT_LIMIT]
-            content += f'\n\n--- 文件过大,仅显示前 {self.format_file_size(PREVIEW_TEXT_LIMIT)} (共 {self.format_file_size(file_size)}) ---\n'
-        self.preview_tab.setPlainText(content)
+            content += f'\n\n--- 文件过大,仅显示前 {_format_byte_size(PREVIEW_TEXT_LIMIT)} (共 {_format_byte_size(file_size)}) ---\n'
+        return content
 
     def _preview_pdf(self, file_path):
         self.preview_tab.setPlainText(_read_pdf_preview(file_path))
@@ -8411,6 +8633,7 @@ class MainWindow(QMainWindow):
                 setattr(self, attr, None)
                 self._safe_stop_thread(thread, wait=False)
         self._manual_preview_path = None
+        self._queued_content_preview = None
         self._content_preview_path = None
         self.current_image_path = None
         self.current_video_path = None
@@ -8465,15 +8688,25 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self.preview_tab.setPlainText(f'预览文件时出错: {str(e)}')
 
+    def _resume_content_preview(self):
+        queued = getattr(self, '_queued_content_preview', None)
+        if queued and queued[0] == self._content_preview_path:
+            self._start_content_preview(*queued)
+
     def _start_content_preview(self, file_path, kind, reader):
         old = getattr(self, '_content_preview_thread', None)
         if old is not None:
+            self._content_preview_thread = None
             self._safe_stop_thread(old, wait=False)
+        self._queued_content_preview = None
         self._content_preview_path = file_path
         self.preview_button.hide()
         self.image_scroll_area.hide()
         self.preview_tab.show()
         self.preview_tab.setPlainText('正在读取...')
+        if sum(isinstance(worker, PreviewReadThread) for worker in self._zombie_threads) >= 2:
+            self._queued_content_preview = (file_path, kind, reader)
+            return
         thread = PreviewReadThread(file_path, kind, reader, self)
         self._content_preview_thread = thread
         thread.result_ready.connect(self._on_content_preview_ready)
@@ -8736,7 +8969,27 @@ class MainWindow(QMainWindow):
         closing = self.close()
         return closing or self._pending_update_command is not None
 
-    def _download_update_asset(self, url, save_path, asset_name='', expected_size=0, expected_sha256=''):
+    def _choose_update_destination(self, default_path):
+        path, _ = QFileDialog.getSaveFileName(
+            self, '保存更新文件', default_path, '可执行文件 (*.exe)',
+            options=QFileDialog.DontConfirmOverwrite,
+        )
+        if not path:
+            return None
+        if not path.lower().endswith('.exe'):
+            path += '.exe'
+        snapshot = _created_snapshot(path)
+        if snapshot[0] is not None:
+            if not os.path.isfile(path) or _is_reparse_point(path):
+                raise OSError('请选择普通文件作为保存位置。')
+            if QMessageBox.question(
+                self, '确认覆盖', f'以下文件已存在，是否覆盖？\n{path}',
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return None
+        return path, snapshot
+
+    def _download_update_asset(self, url, save_path, asset_name='', expected_size=0, expected_sha256='', destination_snapshot=None):
         progress = QProgressDialog('正在下载更新...', '取消', 0, 0, self)
         progress.setWindowTitle('下载更新')
         progress.setWindowModality(Qt.WindowModal)
@@ -8749,7 +9002,7 @@ class MainWindow(QMainWindow):
         old_thread = getattr(self, 'update_download_thread', None)
         if old_thread is not None:
             self._safe_stop_thread(old_thread, wait=False)
-        thread = UpdateDownloadThread(url, save_path, expected_size, expected_sha256, self)
+        thread = UpdateDownloadThread(url, save_path, expected_size, expected_sha256, self, destination_snapshot)
         self.update_download_thread = thread
 
         def update_progress(downloaded, total, speed, eta, resumed, attempt):
@@ -8927,13 +9180,14 @@ class MainWindow(QMainWindow):
                 return
 
             default_path = os.path.join(self._get_download_default_dir(), default_name)
-            save_path, _ = QFileDialog.getSaveFileName(self, '保存更新文件', default_path, '可执行文件 (*.exe)')
-            if not save_path:
+            destination = self._choose_update_destination(default_path)
+            if not destination:
                 return
-            if not save_path.lower().endswith('.exe'):
-                save_path += '.exe'
-
-            downloaded_path = self._download_update_asset(asset.get('browser_download_url'), save_path, asset_name, asset_size, asset_digest)
+            save_path, snapshot = destination
+            downloaded_path = self._download_update_asset(
+                asset.get('browser_download_url'), save_path, asset_name, asset_size, asset_digest,
+                destination_snapshot=snapshot,
+            )
             if not downloaded_path:
                 return
             self.statusBar().showMessage(f'更新已下载: {downloaded_path}')
@@ -8969,7 +9223,7 @@ class MainWindow(QMainWindow):
         about_text = (
             '<h3>SeavoExplorer - 主板项目文件浏览器</h3>'
             f'<p>版本 {APP_VERSION}</p>'
-            '<p>0.7.2 修正父子路径归档和大小写不同的回收站判断，文件号为 0 时仍可撤回。PDF、Excel、Word、图片、粘贴和压缩改在后台进行，大文件可中途取消。.xls 超过 8MB 不预览，视频预览默认不启用。更新在打不开旧进程时会停止。</p>'
+            '<p>0.7.2 切换项目或搜索时清空旧选择。复制、保存版本和压缩会复核源文件内容。撤回前检查文件是否被修改，多窗口编辑注释时会检测冲突。文本和常用文档在后台预览。</p>'
             '<p>0.7.1 修复同名文件误撤回、目录副本残留、部分归档无法撤回和快捷访问保存误报。压缩包在后台预览，项目扫描完成后再定位，下载断点失效时会重新下载。</p>'
             '<p>0.7.0 修正默认「下载」快捷访问（不再指向用户主目录）、未启用时禁止解压 .rar/.7z、拒绝会逃出版本目录的自定义文件夹名，并按 Windows SDK 修正系统代理解析结构体；启动时会应用已保存的「显示隐藏文件」。0.6.10 修复双击快捷访问按钮反复打开资源管理器并卡死、不预览按钮慢速双击打开两次、双击后单击偶发失效，以及标签和占用分析入口双击重复触发；文档补充默认快捷访问说明。0.6.9 在「文件」和「设置」之间增加「编辑」菜单，文件树右键操作和撤回都放在这里；复制完整路径、复制相对路径只保留在编辑菜单。有快捷键的项只在名称后面显示按键。0.6.8 修复撤回未完成时可重试；'
             '并保留此前的占用分析、资源管理器选中、PAC/系统代理支持、无覆盖写入、ZIP 去重、更新回滚和正则风险检测。</p>'
@@ -9055,6 +9309,7 @@ class MainWindow(QMainWindow):
 <li><b>单击</b>项目行：在右侧文件树中显示该项目的文件</li>
 <li><b>双击编号列</b>：在系统资源管理器中打开该项目文件夹</li>
 <li><b>双击注释列</b>：编辑项目注释，注释会自动保存到 <code>seavo_comments.json</code></li>
+<li><b>多个窗口同时编辑</b>：不同项目的注释会合并。若同一条注释有冲突，或其他窗口已更改配置，程序不会覆盖磁盘上的版本。请先记下未保存的改动，重新打开程序后再核对。</li>
 <li><b>右键项目行</b>：置顶 / 取消置顶、在终端中打开、在资源管理器中显示、复制路径、占用分析、隐藏项目；置顶项会加粗并排在列表前部</li>
 <li><b>隐藏项目</b>：不常用或已归档项目可隐藏；如需找回，请使用 <b>设置 → 恢复已隐藏项目</b></li>
 <li><b>文件夹搜索框</b>：输入编号、注释或路径关键词实时过滤项目列表</li>
@@ -9082,11 +9337,14 @@ class MainWindow(QMainWindow):
 <li><b>粘贴副本</b>：把程序内或资源管理器剪贴板中的本地文件/文件夹复制到当前位置，自动处理重名（追加 <code>_副本N</code>）。目录先复制到临时目录，跳过内部的链接和重解析点，完成后才提交</li>
 <li><b>重命名</b>：重命名文件或文件夹（也可按 <b>F2</b>）</li>
 <li><b>保存版本</b>：为文件生成日期版本副本（如 <code>S1200-10_20260708.dsn</code>），当天多次保存按当前最大后缀继续递增（a/b/c...，字母用完后自动续接 aa/ab/...），不会回填缺失的旧后缀，也不会覆盖已有版本</li>
+<li><b>选择操作目标</b>：切换项目或快捷访问目录后，旧选择会清空。搜索时文件树隐藏，请双击结果定位后再操作。删除前请核对确认框中的完整路径。</li>
+<li><b>校验副本</b>：粘贴、保存版本和压缩会再次读取源文件并核对 SHA-256，网络盘可能需要更长时间。若提示源文件变化，请先在原软件中保存，等写入结束后重试。</li>
 <li><b>归档到old文件夹</b>：将文件移入同目录下的 <code>old/</code> 文件夹（自动创建），支持多选</li>
 <li><b>添加到zip压缩包</b>：压缩为同名 <code>.zip</code> 文件</li>
 <li><b>智能解压</b>：仅对 <code>.zip</code>、<code>.rar</code>、<code>.7z</code> 显示</li>
 <li><b>移入回收站</b>：移入系统回收站，避免直接永久删除</li>
 <li><b>撤回</b>：位于菜单 <b>编辑</b>，快捷键显示在名称后面（Ctrl+Z）。撤回最近一次重命名、粘贴副本、保存版本、创建压缩包或归档到 old/。撤回创建类操作会把新文件移入回收站，不会永久删除；原位置被占用时拒绝覆盖，仍为原文件的项目可在排除故障后重试。原路径已有同名替换文件时会跳过该项。移入回收站本身请到系统回收站还原</li>
+<li><b>撤回确认</b>：目录、超过 1 MiB 的文件和内容已变或无法核实的副本会先询问。选择“否”保留该项，稍后可再次按 Ctrl+Z。</li>
 <li><b>在终端中打开</b>：仅文件夹显示；优先用 Windows Terminal 打开，失败后回退到 PowerShell / cmd，并始终定位到所选路径</li>
 <li><b>在资源管理器中显示</b>：打开资源管理器并选中该文件/文件夹（不是只打开所在目录）</li>
 <li><b>复制完整路径 / 复制相对路径</b>：只在菜单 <b>编辑</b> 中，右键菜单不再显示。复制为纯文本，便于粘贴到聊天或文档；不会改写“粘贴副本”用的文件剪贴板。多选时以换行拼接</li>
