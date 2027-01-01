@@ -1514,10 +1514,25 @@ class PreviewButtonFlowTests(unittest.TestCase):
                 skipped.assert_not_called()
             finally:
                 gate.set()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    self.app.processEvents()
+                    workers = window.findChildren(main.QThread)
+                    for worker in workers:
+                        if worker.isRunning():
+                            worker.wait(100)
+                    if (
+                        not any(worker.isRunning() for worker in workers)
+                        and not window._zombie_threads
+                        and not getattr(window, '_queued_content_preview', None)
+                    ):
+                        break
+                    time.sleep(0.005)
                 for worker in window.findChildren(main.QThread):
                     worker.wait(5000)
                 self.app.processEvents()
                 window.deleteLater()
+                self.app.processEvents()
 
     def test_disabling_preview_invalidates_running_worker(self):
         class Window(main.MainWindow):
