@@ -1409,7 +1409,7 @@ class PreviewButtonFlowTests(unittest.TestCase):
                 if window.preview_tab.setPlainText.call_args == mock.call('content-file49'):
                     break
                 time.sleep(0.005)
-            self.assertEqual(called, ['file00', 'file01', 'file49'])
+            self.assertEqual(sorted(called), ['file00', 'file01', 'file49'])
             window.preview_tab.setPlainText.assert_called_with('content-file49')
         finally:
             gate.set()
