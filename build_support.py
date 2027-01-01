@@ -441,9 +441,29 @@ def run_command(command, *, capture=False, check=True, env=None, cwd=ROOT_DIR, d
     return result
 
 
+def _git_executable():
+    """在净化 PATH 的构建子进程中定位 git，避免发布脚本因找不到 git 失败。"""
+    found = shutil.which('git')
+    if found:
+        return found
+    candidates = []
+    for name in ('ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA'):
+        root = os.environ.get(name)
+        if root:
+            candidates.extend([
+                os.path.join(root, 'Git', 'cmd', 'git.exe'),
+                os.path.join(root, 'Git', 'bin', 'git.exe'),
+                os.path.join(root, 'Programs', 'Git', 'cmd', 'git.exe'),
+            ])
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return 'git'
+
+
 def git_output(*arguments, check=True):
     result = run_command(
-        ['git'] + list(arguments),
+        [_git_executable()] + list(arguments),
         capture=True,
         check=check,
     )
@@ -899,8 +919,8 @@ def run_source_checks(skip_tests=False):
             env=test_env,
         )
     if os.path.isdir(os.path.join(ROOT_DIR, '.git')):
-        run_command(['git', 'diff', '--check'])
-        run_command(['git', 'diff', '--cached', '--check'])
+        run_command([_git_executable(), 'diff', '--check'])
+        run_command([_git_executable(), 'diff', '--cached', '--check'])
 
 
 def _is_within(path, root):
