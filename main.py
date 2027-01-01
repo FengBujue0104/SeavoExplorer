@@ -12,6 +12,7 @@ import ctypes
 import shutil
 import stat
 import subprocess
+import struct
 import tempfile
 import http.client
 import hashlib
@@ -147,10 +148,19 @@ def _version_rank_from_suffix(suffix):
     return None
 
 _WINDOWS_RESERVED_NAMES = {
-    'CON', 'PRN', 'AUX', 'NUL',
+    'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$',
     *(f'COM{i}' for i in range(1, 10)),
     *(f'LPT{i}' for i in range(1, 10)),
+    *(f'COM{ch}' for ch in ('\u00b9', '\u00b2', '\u00b3')),
+    *(f'LPT{ch}' for ch in ('\u00b9', '\u00b2', '\u00b3')),
 }
+
+
+def _is_windows_reserved_device_name(component):
+    """Windows 设备保留名判断：忽略扩展名、首尾空格与大小写。"""
+    stem = component.split('.', 1)[0].strip().upper()
+    return stem in _WINDOWS_RESERVED_NAMES
+
 
 def _validate_windows_filename(name):
     """校验 Windows 文件名合法性。返回错误提示；合法返回 None。
@@ -165,8 +175,8 @@ def _validate_windows_filename(name):
         return '名称不能包含 \\ / : * ? " < > | 字符'
     if name.endswith(('.', ' ')):
         return '名称不能以点或空格结尾'
-    stem = name.split('.')[0].strip().upper()
-    if stem in _WINDOWS_RESERVED_NAMES:
+    if _is_windows_reserved_device_name(name):
+        stem = name.split('.')[0].strip().upper()
         return f'"{stem}" 是 Windows 保留名称，请更换名称'
     return None
 
@@ -242,6 +252,10 @@ def _coerce_bool(value, default=False):
     return default
 
 _REGEX_MAX_SAFE_BOUNDED_REPEAT = 16
+# 有界嵌套重复的代价预算：外层重复次数对“内层可匹配长度种数”的指数估算。
+# 用于拦截 (?:a{1,16}){16} 这类固定/有界外层多次包裹变长内层的高回溯结构，
+# 同时保留 ^S(\d{1,2}){2,10}$（2^10=1024）等常见窄编号规则。
+_REGEX_NESTED_REPEAT_COST_LIMIT = 4096
 _REGEX_BRACE_QUANTIFIER_RE = re.compile(r'\{(\d+)(?:,(\d*))?\}')
 
 
@@ -444,6 +458,71 @@ def _regex_node_has_repeated_group(node):
     return False
 
 
+def _regex_group_body_bounds(node):
+    """估算分组体（不含分组自身量词）可匹配的 (min_len, max_len)。
+
+    max_len 为 None 表示长度无上限。仅用于结构启发式判断，宁保守不误放。
+    """
+    if not node.children:
+        return 0, 0
+    minima = []
+    maxima = []
+    for child in node.children:
+        child_min, child_max = _regex_node_length_bounds(child)
+        minima.append(child_min)
+        maxima.append(child_max)
+    if any(value is None for value in maxima):
+        return sum(minima), None
+    return sum(minima), sum(maxima)
+
+
+def _regex_node_length_bounds(node):
+    """估算节点可匹配长度范围 (min_len, max_len)；max_len 为 None 表示无上限。"""
+    if node.kind == 'backref':
+        return 0, None
+    if node.kind == 'atom':
+        if node.quantifier is None:
+            return 1, 1
+        minimum, maximum = node.quantifier
+        return minimum, maximum
+    body_min, body_max = _regex_group_body_bounds(node)
+    minimum, maximum = (1, 1) if node.quantifier is None else node.quantifier
+    low = body_min * minimum
+    if maximum is None or body_max is None:
+        return low, None
+    return low, body_max * maximum
+
+
+def _regex_repeat_cost_exceeds(ambiguity, repetitions, limit):
+    """ambiguity 的 repetitions 次方是否超过 limit（避免计算巨大整数）。"""
+    cost = 1
+    for _ in range(repetitions):
+        cost *= ambiguity
+        if cost > limit:
+            return True
+    return cost > limit
+
+
+def _regex_node_has_expensive_bounded_repeat(node):
+    r"""检测有界外层重复包裹变长内层导致的组合爆炸。
+
+    例如 (?:a{1,16}){16}、(\d{1,2}){10} 这类结构外层次数虽有上限，但每次
+    重复内部可匹配多种长度，回溯路径数随外层次数指数增长。
+    """
+    if node.kind == 'group' and node.quantifier is not None:
+        _minimum, maximum = node.quantifier
+        if maximum is not None and maximum > 1:
+            body_min, body_max = _regex_group_body_bounds(node)
+            if body_max is None:
+                return True
+            ambiguity = body_max - body_min + 1
+            if ambiguity > 1 and _regex_repeat_cost_exceeds(
+                ambiguity, maximum, _REGEX_NESTED_REPEAT_COST_LIMIT
+            ):
+                return True
+    return any(_regex_node_has_expensive_bounded_repeat(child) for child in node.children)
+
+
 def _regex_sequence_has_adjacent_repeats(nodes):
     """Reject adjacent large/unbounded repeat quantifiers.
 
@@ -522,11 +601,13 @@ def _is_regex_safe(pattern):
             return False, 'adjacent large/unbounded repeat quantifiers'
         if any(_regex_node_is_unsafe(node) for node in nodes):
             return False, 'repeated group with variable-length body'
+        if any(_regex_node_has_expensive_bounded_repeat(node) for node in nodes):
+            return False, 'bounded nested repeat has exponential backtracking cost'
         return True, ''
     except Exception:
         return False, 'regex structure is too complex to analyze safely'
 
-APP_VERSION = '0.7.2'
+APP_VERSION = '0.7.3'
 GITHUB_REPO_URL = 'https://github.com/FengBujue0104/SeavoExplorer/'
 GITHUB_RELEASES_URL = 'https://github.com/FengBujue0104/SeavoExplorer/releases'
 GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/FengBujue0104/SeavoExplorer/releases/latest'
@@ -801,6 +882,15 @@ def _same_path(left, right):
     return bool(_path_identity(left)) and _path_identity(left) == _path_identity(right)
 
 
+def _directory_target_ok(directory, identity):
+    """目标目录身份未变且仍不是重解析点。仅缩小竞态窗口，不是跨进程锁。"""
+    return (
+        identity is not None
+        and _directory_identity(directory) == identity
+        and _reparse_point_state(directory) == 'no'
+    )
+
+
 UNDO_STACK_LIMIT = 20
 
 
@@ -820,6 +910,59 @@ def _identity_from_stat(info):
     if info.st_ino:
         return ('ino', info.st_dev, info.st_ino, created)
     return ('stat', info.st_dev, info.st_size, getattr(info, 'st_mtime_ns', None), created)
+
+
+def _directory_identity(path):
+    """目录身份：优先 inode；无 inode 时不使用会随目录内容变化的大小/修改时间。"""
+    if not path:
+        return None
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    created = getattr(info, 'st_birthtime_ns', info.st_ctime_ns) if sys.platform == 'win32' else None
+    if info.st_ino:
+        return ('ino', info.st_dev, info.st_ino, created)
+    return ('dir', info.st_dev, created, stat.S_IFMT(info.st_mode))
+
+
+def _stable_file_identity(path):
+    """文件身份：优先 inode；无 inode 时只用相对稳定的设备与大小。"""
+    if not path:
+        return None
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if info.st_ino:
+        return ('ino', info.st_dev, info.st_ino)
+    return ('file', info.st_dev, info.st_size)
+
+
+def _windows_process_alive(pid):
+    """Windows 进程存活检查；不能用 os.kill(pid, 0)，它在 Windows 不是存在性检查。"""
+    try:
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong),
+        ]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(0x1000, 0, int(pid))
+        if not handle:
+            # 5=ACCESS_DENIED：进程存在但无权查询；87=参数无效，通常表示进程不存在
+            return ctypes.get_last_error() == 5
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return True
 
 
 def _identity_matches(path, identity):
@@ -1031,7 +1174,7 @@ def _copy_stable_content(path, destination, is_canceled, snapshot):
         raise ArchiveExtractionCanceled()
 
 
-def _copy_file_exclusive(source_path, destination_path, is_canceled=None):
+def _copy_file_exclusive(source_path, destination_path, is_canceled=None, pre_commit_check=None):
     """Copy a file to an exact candidate without overwriting it.
 
     The temporary file is created with an unpredictable name in the target
@@ -1039,10 +1182,11 @@ def _copy_file_exclusive(source_path, destination_path, is_canceled=None):
     treat FileExistsError as a race and choose another candidate.
     """
     parent_dir = os.path.dirname(destination_path) or '.'
-    base_name = os.path.basename(destination_path)
+    # 固定短前缀 + 随机名：目标文件名可到 250 字符，临时名不能把单段推到 255 以上。
     fd, temporary = tempfile.mkstemp(
-        prefix='.' + base_name + '.', suffix='.tmp', dir=parent_dir
+        prefix='.seavo-copy-', suffix='.tmp', dir=parent_dir
     )
+    temporary_identity = _object_identity(temporary)
     stream = None
     try:
         stream = os.fdopen(fd, 'wb')
@@ -1055,6 +1199,18 @@ def _copy_file_exclusive(source_path, destination_path, is_canceled=None):
         stream = None
         if _created_snapshot(source_path) != snapshot:
             raise OSError(f'提交前源文件发生变化，请重试：{source_path}')
+        if (
+            _object_identity(temporary) != temporary_identity
+            or _reparse_point_state(temporary) != 'no'
+        ):
+            raise OSError('复制临时文件在提交前发生变化，已中止且未写入')
+        if pre_commit_check is not None:
+            pre_commit_check()
+        if (
+            _object_identity(temporary) != temporary_identity
+            or _reparse_point_state(temporary) != 'no'
+        ):
+            raise OSError('复制临时文件在提交前发生变化，已中止且未写入')
         try:
             os.rename(temporary, destination_path)
         except OSError as error:
@@ -1072,7 +1228,7 @@ def _copy_file_exclusive(source_path, destination_path, is_canceled=None):
         elif fd is not None:
             os.close(fd)
         try:
-            if os.path.exists(temporary):
+            if os.path.exists(temporary) and _identity_matches(temporary, temporary_identity):
                 os.remove(temporary)
         except OSError:
             pass
@@ -1289,8 +1445,25 @@ PREVIEW_EXCEL_MAX_SHEETS = 20
 PREVIEW_DOCX_PARAGRAPHS = 20
 PREVIEW_DOC_LINES = 50
 PREVIEW_XLS_MAX_BYTES = 8 * 1024 * 1024
+# Office/PDF 预览分层预算（单位：字节或字符）。先限制输入大小与 ZIP 展开量，
+# 再在读取时限制单元格/段落/页数与总字符。注意：openpyxl/python-docx/PyPDF2
+# 在返回文本前仍可能先分配库内部内存，这里的输出上限不是库解析阶段的内存硬上限。
+# 取值按常见工程 BOM/说明文档（通常小于 20 MiB）留出余量，并给压缩炸弹留出拒绝边界。
+PREVIEW_OFFICE_MAX_INPUT_BYTES = 64 * 1024 * 1024
+PREVIEW_OFFICE_MAX_ENTRY_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
+PREVIEW_OFFICE_MAX_SHARED_STRINGS_BYTES = 32 * 1024 * 1024
+PREVIEW_OFFICE_MAX_TOTAL_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
+PREVIEW_DOCUMENT_MAX_CHARS = 2 * 1024 * 1024
+PREVIEW_EXCEL_MAX_CELL_CHARS = 4096
+PREVIEW_DOCX_MAX_PARAGRAPH_CHARS = 4096
+PREVIEW_PDF_MAX_PAGE_CHARS = 64 * 1024
+PREVIEW_PDF_MAX_INPUT_BYTES = 64 * 1024 * 1024
 PREVIEW_ARCHIVE_MAX_ENTRIES = 5000
 PREVIEW_ARCHIVE_MAX_OUTPUT_CHARS = 2 * 1024 * 1024
+# ZIP 预览解析预算（与上面的展示预算分开）：超过任一预算时在 zipfile 解析中央目录前拒绝。
+# 中央目录 32 MiB、条目 100000 条；常见工程压缩包远低于此，30,000 空条目样本仍可预览。
+PREVIEW_ZIP_MAX_CENTRAL_DIRECTORY_BYTES = 32 * 1024 * 1024
+PREVIEW_ZIP_MAX_PARSE_ENTRIES = 100000
 # 视频预览截取位置(百分比),从左到右排列
 VIDEO_PREVIEW_POSITIONS = [0.1, 0.3, 0.5, 0.7, 0.9]
 
@@ -1335,6 +1508,10 @@ FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 class ArchiveSafetyError(Exception):
     """压缩包未通过安全预检或解压后校验。"""
+
+    def __init__(self, message, unsafe_cleanup=False):
+        super().__init__(message)
+        self.unsafe_cleanup = unsafe_cleanup
 
 
 class ArchiveExtractionCanceled(Exception):
@@ -1397,6 +1574,48 @@ def _format_os_error(error):
     return f'系统错误 {code}: {detail}' if code is not None else f'系统错误: {detail}'
 
 
+def _is_file_in_use_error(error):
+    code = getattr(error, 'winerror', None)
+    if code in (32, 33):
+        return True
+    return getattr(error, 'errno', None) in (13, 16)
+
+
+def _format_file_operation_error(error):
+    """文件操作失败提示；占用类错误明确给出可重试说明。"""
+    message = _format_os_error(error)
+    if _is_file_in_use_error(error):
+        message += '（文件可能正被预览或其他程序占用，请关闭占用后重试）'
+    return message
+
+
+def _is_usable_regular_file(path):
+    """可保存版本的普通文件：存在、非目录、非重解析点。"""
+    return bool(path) and os.path.isfile(path) and not _is_reparse_point(path)
+
+
+def _resolve_paste_target(window):
+    """统一的粘贴目标解析：返回 (目标目录, 是否多选)。
+
+    搜索隐藏树时返回空目标；单个目录粘到目录内，单个文件粘到所在目录；
+    多选与无有效选择粘到当前项目根目录（无选择时优先当前项所在目录）。
+    """
+    if window.file_tree.isHidden():
+        return None, False
+    selected_paths = window._get_selected_file_paths()
+    if len(selected_paths) > 1:
+        return getattr(window, 'current_folder', None), True
+    if len(selected_paths) == 1:
+        selected_path = selected_paths[0]
+    else:
+        selected_path = window._get_primary_selected_file_path()
+        if not selected_path:
+            return getattr(window, 'current_folder', None), False
+    if os.path.isdir(selected_path):
+        return selected_path, False
+    return os.path.dirname(selected_path), False
+
+
 def _normalize_archive_member_path(name):
     """把归档内路径规范为安全的 Windows 相对路径组件元组。"""
     if not isinstance(name, str):
@@ -1426,14 +1645,28 @@ def _normalize_archive_member_path(name):
             raise ArchiveSafetyError(f'压缩包路径含尾随空格或点: {name}')
         if any(ord(ch) < 32 for ch in part) or any(ch in '<>:"|?*' for ch in part):
             raise ArchiveSafetyError(f'压缩包路径包含 Windows 非法字符: {name}')
-        device_name = part.split('.', 1)[0].upper()
-        if device_name in _WINDOWS_RESERVED_NAMES:
+        if _is_windows_reserved_device_name(part):
             raise ArchiveSafetyError(f'压缩包路径使用 Windows 保留名称: {name}')
     return tuple(parts)
 
 
 def _archive_path_key(parts):
     return tuple(part.casefold() for part in parts)
+
+
+def _record_zip_member(seen_arcnames, arcname, source_path):
+    """按归档冲突键登记成员；同一来源重复出现返回 False，不同来源冲突抛错。"""
+    key = _archive_path_key(
+        tuple(part for part in arcname.replace('\\', '/').split('/') if part)
+    )
+    source_identity = _object_identity(source_path) or ('path', _path_identity(source_path))
+    previous = seen_arcnames.get(key)
+    if previous is None:
+        seen_arcnames[key] = source_identity
+        return True
+    if previous == source_identity:
+        return False
+    raise ArchiveSafetyError(f'压缩包成员冲突：不同来源映射到同一路径 {arcname}')
 
 
 def _build_archive_manifest(raw_entries, archive_size):
@@ -1639,6 +1872,256 @@ def _ensure_archive_disk_space(parent_dir, total_size):
         )
 
 
+_MULTIVOLUME_RAR_PART_RE = re.compile(r'^(?P<base>.+)\.part(?P<index>\d+)\.rar$', re.IGNORECASE)
+_CLEANUP_MAX_ATTEMPTS = 3
+
+
+def _is_multivolume_archive(archive_path):
+    """判断是否为分卷压缩包的一个分卷。
+
+    当前解压流程只处理单个文件；分卷需要 7-Zip 读取相邻分卷。若把分卷复制到
+    私有临时目录会丢失其余分卷，因此这里提前识别并明确拒绝，不悄悄改变语义。
+    """
+    basename = os.path.basename(archive_path)
+    match = _MULTIVOLUME_RAR_PART_RE.match(basename)
+    if match:
+        if int(match.group('index')) != 1:
+            return True
+        parent_dir = os.path.dirname(archive_path)
+        try:
+            names = os.listdir(parent_dir)
+        except OSError as error:
+            raise ArchiveSafetyError(f'无法确认压缩包是否为分卷：{error}') from error
+        base = match.group('base').casefold()
+        for name in names:
+            other = _MULTIVOLUME_RAR_PART_RE.match(name)
+            if (
+                other
+                and other.group('base').casefold() == base
+                and int(other.group('index')) > 1
+            ):
+                return True
+        return False
+    if basename.lower().endswith('.rar'):
+        stem = os.path.splitext(basename)[0]
+        parent_dir = os.path.dirname(archive_path)
+        try:
+            os.lstat(os.path.join(parent_dir, stem + '.r00'))
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise ArchiveSafetyError(f'无法确认压缩包是否为分卷：{error}') from error
+        else:
+            return True
+    return False
+
+
+def _make_private_archive_copy(archive_path, is_canceled):
+    """复制压缩包到受控私有目录，预检与解压只读这份一致性副本。
+
+    返回 (copy_dir, copy_path)。副本保留原扩展名，放在同一磁盘的随机命名目录中，
+    不会混入待提交的解压树。复制使用两遍哈希与源快照校验，复制期间源变化或取消
+    会中止并清理副本。
+    """
+    parent_dir = os.path.dirname(archive_path)
+    ext = os.path.splitext(archive_path)[1].lower()
+    copy_dir = tempfile.mkdtemp(prefix='.seavo-archive-copy-', dir=parent_dir)
+    copy_identity = _directory_identity(copy_dir)
+    copy_path = os.path.join(copy_dir, 'archive' + ext)
+    snapshot = _created_snapshot(archive_path)
+    try:
+        with open(copy_path, 'xb') as destination:
+            _copy_stable_content(archive_path, destination, is_canceled, snapshot)
+            destination.flush()
+            os.fsync(destination.fileno())
+    except ArchiveExtractionCanceled as error:
+        cleanup = _cleanup_owned_tree(copy_dir, copy_identity)
+        if cleanup.leftover:
+            raise ArchiveExtractionCanceled(
+                _cleanup_leftover_message(str(error), [cleanup])
+            ) from error
+        raise
+    except OSError as error:
+        cleanup = _cleanup_owned_tree(copy_dir, copy_identity)
+        message = _cleanup_leftover_message(
+            f'无法安全读取压缩包：{error}', [cleanup]
+        )
+        raise ArchiveSafetyError(message) from error
+    except BaseException as error:
+        cleanup = _cleanup_owned_tree(copy_dir, copy_identity)
+        if cleanup.leftover:
+            message = _cleanup_leftover_message(str(error), [cleanup])
+            if isinstance(error, OSError):
+                raise OSError(message) from error
+        raise
+    return copy_dir, copy_path
+
+
+def _open_private_copy_guard(path):
+    """Windows：以只读打开并禁止其他打开写入/删除/替换，返回句柄。
+
+    7-Zip 以只读方式仍可打开该文件；任何原位写入、删除或改名替换都会被系统拒绝，
+    直到本任务在预检和解压完成后显式关闭句柄。非 Windows 平台返回 None。
+    """
+    if sys.platform != 'win32':
+        return None
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    absolute = os.path.abspath(path)
+    if not absolute.startswith('\\\\?\\'):
+        if absolute.startswith('\\\\'):
+            absolute = '\\\\?\\UNC\\' + absolute[2:]
+        else:
+            absolute = '\\\\?\\' + absolute
+    handle = kernel32.CreateFileW(
+        absolute,
+        0x80000000,   # GENERIC_READ
+        0x00000001,   # FILE_SHARE_READ：允许 7-Zip 读取，拒绝写入/删除/替换
+        None,
+        3,            # OPEN_EXISTING
+        0x80,         # FILE_ATTRIBUTE_NORMAL
+        None,
+    )
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        error = ctypes.get_last_error()
+        raise OSError(error, f'无法锁定压缩包工作副本（可能被占用或不可读）：{path}')
+    return handle
+
+
+def _close_private_copy_guard(handle):
+    if handle is None or sys.platform != 'win32':
+        return
+    try:
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _remove_owned_tree(path):
+    """删除本任务创建的临时目录树；遇到重解析点只删除该条目本身，不进入目标。"""
+    if _is_reparse_point(path):
+        st = os.lstat(path)
+        if stat.S_ISDIR(st.st_mode):
+            os.rmdir(path)
+        else:
+            os.unlink(path)
+        return
+    if os.path.isdir(path):
+        with os.scandir(path) as entries:
+            for entry in entries:
+                _remove_owned_tree(entry.path)
+        os.rmdir(path)
+        return
+    os.unlink(path)
+
+
+def _make_owned_tree_writable(path):
+    """为本任务创建的普通只读文件/目录去掉只读属性；不跟进重解析点。"""
+    if _is_reparse_point(path):
+        return
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    try:
+        if not (st.st_mode & stat.S_IWRITE):
+            os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+    except OSError:
+        pass
+    if stat.S_ISDIR(st.st_mode):
+        try:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    _make_owned_tree_writable(entry.path)
+        except OSError:
+            pass
+
+
+_CleanupResult = namedtuple('_CleanupResult', ['leftover', 'replaced'])
+
+
+def _cleanup_owned_tree(directory, expected_identity):
+    """清理本任务创建且身份一致的临时目录。
+
+    返回 _CleanupResult：leftover 为残留路径（已清理为 None），replaced 表示
+    路径已被替换或所有权无法确认（此时不得提示用户按该路径直接删除）。
+    每轮删除前、异常后改属性前、等待后重试前都重新核对所有权和重解析点状态。
+    """
+    if not directory or not os.path.lexists(directory):
+        return _CleanupResult(None, False)
+    if expected_identity is None:
+        # 无法取得创建时的身份时宁可报告残留，也不删除可能是别人的对象
+        return _CleanupResult(directory, True)
+
+    def still_owned():
+        if not os.path.lexists(directory):
+            return False
+        return (
+            _directory_identity(directory) == expected_identity
+            and _reparse_point_state(directory) == 'no'
+        )
+
+    for attempt in range(_CLEANUP_MAX_ATTEMPTS):
+        if not os.path.lexists(directory):
+            return _CleanupResult(None, False)
+        if not still_owned():
+            return _CleanupResult(directory, True)
+        try:
+            _remove_owned_tree(directory)
+        except OSError:
+            if not os.path.lexists(directory):
+                return _CleanupResult(None, False)
+            if not still_owned():
+                return _CleanupResult(directory, True)
+            if attempt < _CLEANUP_MAX_ATTEMPTS - 1:
+                _make_owned_tree_writable(directory)
+                time.sleep(0.05 * (attempt + 1))
+            continue
+        if not os.path.lexists(directory):
+            return _CleanupResult(None, False)
+    if os.path.lexists(directory):
+        if not still_owned():
+            return _CleanupResult(directory, True)
+        return _CleanupResult(directory, False)
+    return _CleanupResult(None, False)
+
+
+def _cleanup_leftover_message(message, results):
+    """组合原始原因、已确认归属的残留、被替换路径与对应处理建议。"""
+    owned = []
+    replaced = []
+    for result in results:
+        if not result:
+            continue
+        if isinstance(result, _CleanupResult):
+            if result.leftover:
+                if result.replaced:
+                    replaced.append(result.leftover)
+                else:
+                    owned.append(result.leftover)
+        else:
+            owned.append(result)
+    lines = []
+    if message:
+        lines.append(message)
+    if owned:
+        lines.append('以下本任务创建的临时文件未能自动清理：')
+        lines.extend(str(path) for path in owned)
+        lines.append('请先关闭可能占用这些文件的程序，再手动删除上述路径。')
+    if replaced:
+        lines.append('以下临时目录路径已被替换或无法确认归属，程序未删除该路径：')
+        lines.extend(str(path) for path in replaced)
+        lines.append('请勿按此路径直接删除，先确认它是否属于其他程序或用户。')
+    return '\n'.join(lines)
+
+
 def _safe_stage_target(stage_dir, parts):
     target = os.path.join(stage_dir, *parts)
     stage_real = os.path.realpath(stage_dir)
@@ -1680,7 +2163,75 @@ def _extract_zip_to_stage(zf, manifest, stage_dir, is_canceled, progress_callbac
             progress_callback(f'正在解压：{index}/{len(manifest)}')
 
 
-def _validate_staged_tree(stage_dir, manifest, is_canceled=lambda: False):
+def _collect_tree_snapshot(root_dir):
+    """返回目录树快照：相对路径 -> 对象身份；遇到链接/重解析点或越界即报错。"""
+    if not os.path.isdir(root_dir):
+        raise ArchiveSafetyError('临时目录不存在或已损坏')
+    root_identity = _directory_identity(root_dir)
+    if root_identity is None or _reparse_point_state(root_dir) != 'no':
+        raise ArchiveSafetyError('临时目录已被替换或变为链接')
+    snapshot = {'.': root_identity}
+    root_real = os.path.realpath(root_dir)
+    stack = [root_dir]
+    while stack:
+        directory = stack.pop()
+        try:
+            entries = list(os.scandir(directory))
+        except OSError as error:
+            raise ArchiveSafetyError(f'无法读取临时目录: {error}') from error
+        for entry in entries:
+            path = entry.path
+            st = os.lstat(path)
+            if os.path.islink(path) or getattr(st, 'st_file_attributes', 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ArchiveSafetyError(f'临时目录包含链接或 reparse point: {entry.name}')
+            real_path = os.path.realpath(path)
+            if os.path.commonpath([root_real, real_path]) != root_real:
+                raise ArchiveSafetyError(f'临时目录内容越过根目录: {entry.name}')
+            rel = os.path.relpath(path, root_dir).replace('\\', '/')
+            if stat.S_ISDIR(st.st_mode):
+                snapshot[rel] = _directory_identity(path)
+                stack.append(path)
+            else:
+                snapshot[rel] = _stable_file_identity(path)
+    return snapshot
+
+
+def _tree_signature(root_dir):
+    """返回目录树结构签名：相对路径 -> ('dir',) 或 ('file', 大小)；跳过链接/重解析点。"""
+    signature = {}
+    if not os.path.isdir(root_dir):
+        return signature
+    stack = [root_dir]
+    while stack:
+        directory = stack.pop()
+        try:
+            entries = list(os.scandir(directory))
+        except OSError as error:
+            raise ArchiveSafetyError(f'无法读取目录: {error}') from error
+        for entry in entries:
+            path = entry.path
+            if _is_reparse_point(path):
+                continue
+            st = os.lstat(path)
+            rel = os.path.relpath(path, root_dir).replace('\\', '/')
+            if stat.S_ISDIR(st.st_mode):
+                signature[rel] = ('dir',)
+                stack.append(path)
+            else:
+                signature[rel] = ('file', st.st_size)
+    return signature
+
+
+def _verify_tree_snapshot(root_dir, expected_snapshot):
+    """按创建/复制时记录的身份复核整棵树，发现替换立即中止。"""
+    current = _collect_tree_snapshot(root_dir)
+    if current != expected_snapshot:
+        raise ArchiveSafetyError(
+            '临时目录内容在提交前发生变化，已中止提交', unsafe_cleanup=True
+        )
+
+
+def _validate_staged_tree(stage_dir, manifest, is_canceled=lambda: False, expected_stage_identity=None):
     expected_files = {}
     expected_dirs = set()
     for entry in manifest:
@@ -1697,6 +2248,12 @@ def _validate_staged_tree(stage_dir, manifest, is_canceled=lambda: False):
     actual_files = {}
     actual_dirs = set()
     stage_real = os.path.realpath(stage_dir)
+    stage_root_identity = _directory_identity(stage_dir)
+    if stage_root_identity is None or _reparse_point_state(stage_dir) != 'no':
+        raise ArchiveSafetyError('解压临时目录已被替换或变为链接')
+    if expected_stage_identity is not None and stage_root_identity != expected_stage_identity:
+        raise ArchiveSafetyError('解压临时目录在解压后被替换，已中止')
+    snapshot = {'.': stage_root_identity}
     for root, dirs, files in os.walk(stage_dir, followlinks=False):
         if is_canceled():
             raise ArchiveExtractionCanceled()
@@ -1716,13 +2273,16 @@ def _validate_staged_tree(stage_dir, manifest, is_canceled=lambda: False):
                 key = _archive_path_key(parts)
                 if is_dir:
                     actual_dirs.add(key)
+                    snapshot[rel] = _directory_identity(path)
                 else:
                     actual_files[key] = st.st_size
+                    snapshot[rel] = _stable_file_identity(path)
 
     if actual_files != expected_files:
         raise ArchiveSafetyError('解压后的文件集合或大小与压缩包清单不一致')
     if actual_dirs != expected_dirs:
         raise ArchiveSafetyError('解压后的目录集合与压缩包清单不一致')
+    return snapshot
 
 
 def _unique_destination_candidates(parent_dir, name, is_dir):
@@ -1738,10 +2298,12 @@ def _unique_destination_candidates(parent_dir, name, is_dir):
     raise ArchiveSafetyError('无法生成唯一的解压目标名称')
 
 
-def _rename_without_overwrite(source, parent_dir, name, is_dir):
+def _rename_without_overwrite(source, parent_dir, name, is_dir, pre_commit_check=None):
     for candidate in _unique_destination_candidates(parent_dir, name, is_dir):
         if os.path.lexists(candidate):
             continue
+        if pre_commit_check is not None:
+            pre_commit_check()
         try:
             os.rename(source, candidate)
             return candidate
@@ -1754,22 +2316,50 @@ def _rename_without_overwrite(source, parent_dir, name, is_dir):
     raise ArchiveSafetyError('无法提交解压结果')
 
 
-def _commit_staged_extraction(stage_dir, parent_dir, archive_name):
+def _commit_staged_extraction(
+    stage_dir, parent_dir, archive_name, stage_identity=None,
+    parent_identity=None, stage_snapshot=None,
+):
+    """提交解压结果，返回 (目标路径, _CleanupResult)。
+
+    单顶层条目时把该条目移出临时目录再清理空目录；多条目时整体重命名临时目录。
+    任何情况下都不覆盖已有目标；提交前复核暂存根、实际待提交对象和父目录身份，
+    清理失败不当作解压失败，只如实返回清理结果。
+    """
+    if parent_identity is not None and not _directory_target_ok(parent_dir, parent_identity):
+        raise ArchiveSafetyError('解压目标目录已被替换或变为链接，已中止且未写入')
+
+    def verify_sources():
+        if stage_identity is not None and not _directory_target_ok(stage_dir, stage_identity):
+            raise ArchiveSafetyError(
+                '解压临时目录已被替换或变为链接，已中止且未写入', unsafe_cleanup=True
+            )
+        if stage_snapshot is not None:
+            _verify_tree_snapshot(stage_dir, stage_snapshot)
+
+    def verify_commit():
+        if parent_identity is not None and not _directory_target_ok(parent_dir, parent_identity):
+            raise ArchiveSafetyError('解压目标目录已被替换或变为链接，已中止且未写入')
+        verify_sources()
+
+    verify_sources()
     top_items = os.listdir(stage_dir)
     if not top_items:
         raise ArchiveSafetyError('压缩包解压后没有内容')
     if len(top_items) == 1:
         name = top_items[0]
         source = os.path.join(stage_dir, name)
-        destination = _rename_without_overwrite(source, parent_dir, name, os.path.isdir(source))
-        try:
-            os.rmdir(stage_dir)
-        except OSError:
-            shutil.rmtree(stage_dir, ignore_errors=True)
-        return destination, not os.path.exists(stage_dir)
+        destination = _rename_without_overwrite(
+            source, parent_dir, name, os.path.isdir(source),
+            pre_commit_check=verify_commit,
+        )
+        cleanup = _cleanup_owned_tree(stage_dir, stage_identity)
+        return destination, cleanup
     name = _safe_structure_folder_name(archive_name) or '解压内容'
-    destination = _rename_without_overwrite(stage_dir, parent_dir, name, True)
-    return destination, True
+    destination = _rename_without_overwrite(
+        stage_dir, parent_dir, name, True, pre_commit_check=verify_commit,
+    )
+    return destination, _CleanupResult(None, False)
 
 
 def _subprocess_window_options():
@@ -1910,8 +2500,15 @@ def _transactional_extract_archive(
     is_canceled=lambda: False,
     progress_callback=None,
     process_callback=None,
+    cleanup_warning_callback=None,
 ):
-    """安全解压到 staging，完整校验后以不覆盖方式提交，返回最终目标路径。"""
+    """安全解压到 staging，完整校验后以不覆盖方式提交，返回最终目标路径。
+
+    RAR/7Z 会先复制到受控私有目录，预检与解压只读同一份经源一致性核验的副本，
+    避免两次打开之间源文件被替换导致校验与实际解压内容不一致。临时副本和 staging
+    在结束或失败时只清理本任务创建且身份一致的对象；清理失败时在错误信息中给出
+    残留路径与手动处理建议，不把已提交的成功结果改报失败。
+    """
     archive_path = os.path.abspath(archive_path)
     if not os.path.isfile(archive_path):
         raise ArchiveSafetyError('压缩包不存在')
@@ -1922,40 +2519,80 @@ def _transactional_extract_archive(
         raise ArchiveSafetyError('未找到7-Zip，请在设置中指定7z.exe路径或安装7-Zip')
 
     parent_dir = os.path.dirname(archive_path)
+    parent_identity = _directory_identity(parent_dir)
+    if parent_identity is None or _reparse_point_state(parent_dir) != 'no':
+        raise ArchiveSafetyError('解压目标目录不存在或是链接/重解析点，已中止')
     archive_name = os.path.splitext(os.path.basename(archive_path))[0]
     identity_before = _archive_identity(archive_path)
     manifest = None
     total_size = 0
     zip_file = None
+    working_archive = None
+    working_identity = None
+    copy_dir = None
+    copy_identity = None
+    copy_guard = None
+    copy_object_identity = None
+    stage_dir = None
+    stage_identity = None
+    stage_committed = False
 
-    if progress_callback:
-        progress_callback('正在检查压缩包安全性...')
     try:
         if ext == '.zip':
-            import zipfile
-            zip_file = zipfile.ZipFile(archive_path, 'r')
-            manifest, total_size = _build_archive_manifest(
-                _zip_raw_entries(zip_file),
-                identity_before[0],
-            )
+            working_archive = archive_path
+            working_identity = identity_before
         else:
-            raw_entries = _inspect_7z_archive(
-                sevenzip,
-                archive_path,
-                is_canceled,
-                process_callback,
-            )
-            manifest, total_size = _build_archive_manifest(raw_entries, identity_before[0])
-
-        if _archive_identity(archive_path) != identity_before:
-            raise ArchiveSafetyError('压缩包在检查期间发生变化，已停止解压')
-        _ensure_archive_disk_space(parent_dir, total_size)
-        if is_canceled():
-            raise ArchiveExtractionCanceled()
-
-        stage_dir = tempfile.mkdtemp(prefix='.seavo-extract-', dir=parent_dir)
-        stage_consumed = False
+            if _is_multivolume_archive(archive_path):
+                raise ArchiveSafetyError('暂不支持分卷压缩包，请解压完整分卷后重试')
+            if progress_callback:
+                progress_callback('正在创建压缩包一致性副本...')
+            _ensure_archive_disk_space(parent_dir, identity_before[0])
+            copy_dir, working_archive = _make_private_archive_copy(archive_path, is_canceled)
+            copy_identity = _directory_identity(copy_dir)
         try:
+            if ext != '.zip':
+                working_identity = _archive_identity(working_archive)
+                copy_object_identity = _object_identity(working_archive)
+                copy_guard = _open_private_copy_guard(working_archive)
+                if (
+                    copy_object_identity is None
+                    or _object_identity(working_archive) != copy_object_identity
+                    or _archive_identity(working_archive) != working_identity
+                ):
+                    raise ArchiveSafetyError(
+                        '压缩包工作副本在预检前被替换或发生变化，已中止'
+                    )
+            if progress_callback:
+                progress_callback('正在检查压缩包安全性...')
+            if ext == '.zip':
+                import zipfile
+                zip_file = zipfile.ZipFile(working_archive, 'r')
+                manifest, total_size = _build_archive_manifest(
+                    _zip_raw_entries(zip_file),
+                    working_identity[0],
+                )
+            else:
+                raw_entries = _inspect_7z_archive(
+                    sevenzip,
+                    working_archive,
+                    is_canceled,
+                    process_callback,
+                )
+                manifest, total_size = _build_archive_manifest(raw_entries, working_identity[0])
+
+            if _archive_identity(working_archive) != working_identity:
+                raise ArchiveSafetyError('压缩包在检查期间发生变化，已停止解压')
+            if ext != '.zip' and _object_identity(working_archive) != copy_object_identity:
+                raise ArchiveSafetyError('压缩包工作副本在预检后被替换，已中止')
+            # 私有副本已占用磁盘，这里只核算解压内容与安全余量，避免重复计入副本体积
+            _ensure_archive_disk_space(parent_dir, total_size)
+            if is_canceled():
+                raise ArchiveExtractionCanceled()
+
+            stage_dir = tempfile.mkdtemp(prefix='.seavo-extract-', dir=parent_dir)
+            stage_identity = _directory_identity(stage_dir)
+            if not _directory_target_ok(parent_dir, parent_identity):
+                raise ArchiveSafetyError('解压目标目录已被替换或变为链接，已中止且未写入')
             if progress_callback:
                 progress_callback('正在解压到安全临时目录...')
             if ext == '.zip':
@@ -1969,30 +2606,77 @@ def _transactional_extract_archive(
             else:
                 _extract_7z_to_stage(
                     sevenzip,
-                    archive_path,
+                    working_archive,
                     stage_dir,
                     is_canceled,
                     process_callback,
                 )
-            if _archive_identity(archive_path) != identity_before:
+            if _archive_identity(working_archive) != working_identity:
                 raise ArchiveSafetyError('压缩包在解压期间发生变化，已丢弃临时结果')
+            if ext != '.zip':
+                if _object_identity(working_archive) != copy_object_identity:
+                    raise ArchiveSafetyError('压缩包工作副本在解压后被替换，已中止')
+                _close_private_copy_guard(copy_guard)
+                copy_guard = None
             if is_canceled():
                 raise ArchiveExtractionCanceled()
+            stage_snapshot = _collect_tree_snapshot(stage_dir)
             if progress_callback:
                 progress_callback('正在校验并提交解压结果...')
-            _validate_staged_tree(stage_dir, manifest, is_canceled)
+            _validate_staged_tree(stage_dir, manifest, is_canceled, stage_identity)
+            if not _directory_target_ok(parent_dir, parent_identity):
+                raise ArchiveSafetyError('解压目标目录已被替换或变为链接，已中止且未写入')
+            _verify_tree_snapshot(stage_dir, stage_snapshot)
             if is_canceled():
                 raise ArchiveExtractionCanceled()
-            destination, stage_consumed = _commit_staged_extraction(
+            destination, stage_cleanup = _commit_staged_extraction(
                 stage_dir,
                 parent_dir,
                 archive_name,
+                stage_identity,
+                parent_identity,
+                stage_snapshot,
             )
-            return destination
-        finally:
-            if not stage_consumed and os.path.isdir(stage_dir):
-                shutil.rmtree(stage_dir, ignore_errors=True)
+            stage_committed = True
+        except BaseException as error:
+            if copy_guard is not None:
+                _close_private_copy_guard(copy_guard)
+                copy_guard = None
+            unsafe_cleanup = bool(getattr(error, 'unsafe_cleanup', False))
+            cleanup_results = []
+            if not stage_committed:
+                if unsafe_cleanup:
+                    if stage_dir and os.path.lexists(stage_dir):
+                        cleanup_results.append(_CleanupResult(stage_dir, True))
+                else:
+                    cleanup_results.append(
+                        _cleanup_owned_tree(stage_dir, stage_identity)
+                    )
+            cleanup_results.append(_cleanup_owned_tree(copy_dir, copy_identity))
+            if not any(result.leftover for result in cleanup_results):
+                raise
+            message = _cleanup_leftover_message(str(error), cleanup_results)
+            if isinstance(error, ArchiveExtractionCanceled):
+                raise ArchiveExtractionCanceled(message) from error
+            if isinstance(error, ArchiveSafetyError):
+                raise ArchiveSafetyError(
+                    message, unsafe_cleanup=unsafe_cleanup
+                ) from error
+            raise ArchiveSafetyError(message, unsafe_cleanup=unsafe_cleanup) from error
+
+        # 提交成功后清理私有副本；失败只报告残留，不改报解压失败
+        copy_cleanup = _cleanup_owned_tree(copy_dir, copy_identity)
+        cleanup_results = [stage_cleanup, copy_cleanup]
+        if any(result.leftover for result in cleanup_results) and cleanup_warning_callback:
+            cleanup_warning_callback(
+                _cleanup_leftover_message(
+                    '解压已完成，但临时文件未能全部清理。', cleanup_results
+                )
+            )
+        return destination
     finally:
+        if copy_guard is not None:
+            _close_private_copy_guard(copy_guard)
         if zip_file is not None:
             zip_file.close()
 
@@ -2540,6 +3224,50 @@ def _validate_network_url(url):
     return value
 
 
+_RELEASE_TAG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+_RELEASE_PATH_BASE = '/FengBujue0104/SeavoExplorer/releases'
+
+
+def _normalize_release_url(url):
+    """只允许打开本项目 GitHub HTTPS 发布列表或标签页，其余回退到内置发布页。
+
+    与网络请求的 `_validate_network_url` 分开：资产 CDN 等下载地址仍由前者校验，
+    这里仅约束交给系统浏览器打开的发布页地址。
+    """
+    value = str(url or '').strip()
+    if value:
+        try:
+            parsed = urllib.parse.urlsplit(value)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            try:
+                port = parsed.port
+            except ValueError:
+                port = -1
+            host = parsed.hostname
+            path = parsed.path.rstrip('/')
+            base = _RELEASE_PATH_BASE
+            tag_prefix = base + '/tag/'
+            is_list = path.lower() == base.lower()
+            tag = None
+            if path.lower().startswith(tag_prefix.lower()):
+                tag = path[len(tag_prefix):]
+            if (
+                parsed.scheme.lower() == 'https'
+                and host is not None
+                and host.lower() == 'github.com'
+                and parsed.username is None
+                and parsed.password is None
+                and port in (None, 443)
+                and not parsed.query
+                and not parsed.fragment
+                and (is_list or (tag and _RELEASE_TAG_RE.match(tag)))
+            ):
+                return value
+    return GITHUB_RELEASES_URL
+
+
 class _HttpHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         redirected = urllib.request.HTTPRedirectHandler.redirect_request(
@@ -2587,8 +3315,170 @@ class UpdateDownloadThread(QThread):
         self.expected_sha256 = (expected_sha256 or '').strip().lower()
         # 临时文件绑定 URL 指纹：不同 URL 的下载绝不复用同一个 .part，
         # 避免旧内容与新内容拼接导致的静默损坏（跨版本/资产重传场景）。
-        fingerprint = hashlib.sha256(url.encode('utf-8')).hexdigest()[:12] if isinstance(url, str) and url else 'download'
-        self.part_path = save_path + '.' + fingerprint + '.part'
+        self._url_fingerprint = (
+            hashlib.sha256(url.encode('utf-8')).hexdigest()[:12]
+            if isinstance(url, str) and url else 'download'
+        )
+        self.part_path = save_path + '.' + self._url_fingerprint + '.part'
+        self._default_part_path = self.part_path
+        self._part_lock_path = None
+        self._part_lock_token = None
+
+    def _lock_owner_alive(self, lock_path):
+        try:
+            with open(lock_path, 'r', encoding='ascii') as stream:
+                parts = stream.read().split()
+            pid = int(parts[0])
+        except (OSError, ValueError, IndexError):
+            return False
+        if pid == os.getpid():
+            # 同一进程内的旧线程：只要锁还在就视为仍占用，避免共享写入
+            return True
+        if sys.platform == 'win32':
+            return _windows_process_alive(pid)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return True
+        return True
+
+    def _try_claim_part(self, part_path, token):
+        lock_path = part_path + '.lock'
+        reclaim_path = lock_path + '.reclaim'
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            if self._lock_owner_alive(lock_path):
+                return False
+            # 只允许一个回收者处理陈旧锁，避免并发删除对方刚建立的新锁
+            try:
+                reclaim_fd = os.open(
+                    reclaim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+                )
+            except OSError:
+                return False
+            try:
+                try:
+                    os.write(reclaim_fd, f'{os.getpid()} {token}'.encode('ascii'))
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        os.close(reclaim_fd)
+                    except OSError:
+                        pass
+                if not os.path.exists(lock_path) or self._lock_owner_alive(lock_path):
+                    return False
+                try:
+                    os.remove(lock_path)
+                except OSError:
+                    return False
+                try:
+                    fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except OSError:
+                    return False
+            finally:
+                try:
+                    os.remove(reclaim_path)
+                except OSError:
+                    pass
+        except OSError:
+            return False
+        try:
+            os.write(fd, f'{os.getpid()} {token}'.encode('ascii'))
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.remove(lock_path)
+            except OSError:
+                pass
+            return False
+        os.close(fd)
+        self._part_lock_path = lock_path
+        self._part_lock_token = token
+        return True
+
+    def _claim_part_path(self):
+        """为本次任务独占 .part：旧任务仍占用时改用私有临时文件，绝不共享写入。"""
+        if self._part_lock_token is not None:
+            return
+        token = os.urandom(8).hex()
+        self.part_path = self._default_part_path
+        # 只有默认 .part 已有进度时才优先续传它；空/不存在的默认文件不能跳过
+        # 其他已存在的随机续传片段。
+        if self._part_has_progress(self.part_path) and self._try_claim_part(
+            self.part_path, token
+        ):
+            return
+        # 其他任务可能留下随机命名的 .part；重新扫描并认领未被占用的同 URL 片段，
+        # 使取消后再次下载仍能找到可续传内容。
+        for candidate in self._resumable_part_candidates():
+            if self._try_claim_part(candidate, token):
+                self.part_path = candidate
+                return
+        if self._try_claim_part(self.part_path, token):
+            return
+        self.part_path = (
+            f'{self.save_path}.{self._url_fingerprint}.{token}.part'
+        )
+        if not self._try_claim_part(self.part_path, token):
+            raise OSError('无法为下载创建独占临时文件，请稍后重试')
+
+    def _part_has_progress(self, path):
+        try:
+            return os.path.isfile(path) and os.path.getsize(path) > 0
+        except OSError:
+            return False
+
+    def _resumable_part_candidates(self):
+        directory = os.path.dirname(self.save_path) or '.'
+        prefix = os.path.basename(self.save_path) + '.' + self._url_fingerprint + '.'
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            return []
+        candidates = []
+        for name in names:
+            if not (name.startswith(prefix) and name.endswith('.part')):
+                continue
+            path = os.path.join(directory, name)
+            if path == self._default_part_path:
+                continue
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            if size <= 0:
+                continue
+            candidates.append((size, path))
+        candidates.sort(reverse=True)
+        return [path for _size, path in candidates]
+
+    def _release_part_claim(self):
+        token = self._part_lock_token
+        lock_path = self._part_lock_path
+        self._part_lock_token = None
+        self._part_lock_path = None
+        if not token or not lock_path:
+            return
+        try:
+            with open(lock_path, 'r', encoding='ascii') as stream:
+                content = stream.read()
+        except OSError:
+            return
+        if token not in content:
+            return
+        try:
+            os.remove(lock_path)
+        except OSError:
+            pass
 
     def _make_request(self, start=0):
         headers = {'User-Agent': f'SeavoExplorer/{APP_VERSION}'}
@@ -2670,6 +3560,8 @@ class UpdateDownloadThread(QThread):
             self.status_changed.emit('断点已失效，正在从头重新下载...')
 
     def _download_once(self, attempt):
+        os.makedirs(os.path.dirname(self.save_path) or '.', exist_ok=True)
+        self._claim_part_path()
         existing = self._partial_size()
         if self.expected_size and existing >= self.expected_size:
             existing = 0
@@ -2753,6 +3645,7 @@ class UpdateDownloadThread(QThread):
                 self.download_canceled.emit(self.part_path, downloaded)
                 return False
             self._commit_download()
+            self._release_part_claim()
             self.progress_changed.emit(downloaded, total, 0.0, -1, resumed, attempt)
             self.download_completed.emit(self.save_path)
             return True
@@ -2772,60 +3665,63 @@ class UpdateDownloadThread(QThread):
 
     def run(self):
         last_error = None
-        for attempt in range(1, self.MAX_RETRIES + 2):
-            if self.isInterruptionRequested():
-                self.download_canceled.emit(self.part_path, self._partial_size())
-                return
-            try:
-                if attempt > 1:
-                    self.status_changed.emit(f'网络中断，正在重试 ({attempt - 1}/{self.MAX_RETRIES})...')
-                if self._download_once(attempt):
+        try:
+            for attempt in range(1, self.MAX_RETRIES + 2):
+                if self.isInterruptionRequested():
+                    self.download_canceled.emit(self.part_path, self._partial_size())
                     return
-                return
-            except urllib.error.HTTPError as e:
-                last_error = e
-                if e.code not in (500, 502, 503, 504) or attempt > self.MAX_RETRIES:
+                try:
+                    if attempt > 1:
+                        self.status_changed.emit(f'网络中断，正在重试 ({attempt - 1}/{self.MAX_RETRIES})...')
+                    if self._download_once(attempt):
+                        return
+                    return
+                except urllib.error.HTTPError as e:
+                    last_error = e
+                    if e.code not in (500, 502, 503, 504) or attempt > self.MAX_RETRIES:
+                        break
+                except UpdateDownloadIntegrityError as e:
+                    # 内容校验失败：重试无意义（同一 URL 内容不变），直接失败并清理临时文件
+                    last_error = e
                     break
-            except UpdateDownloadIntegrityError as e:
-                # 内容校验失败：重试无意义（同一 URL 内容不变），直接失败并清理临时文件
-                last_error = e
-                break
-            except urllib.error.URLError as e:
-                last_error = e
-                if attempt > self.MAX_RETRIES:
+                except urllib.error.URLError as e:
+                    last_error = e
+                    if attempt > self.MAX_RETRIES:
+                        break
+                except (socket.timeout, TimeoutError, http.client.IncompleteRead, http.client.RemoteDisconnected, ConnectionError) as e:
+                    last_error = e
+                    if attempt > self.MAX_RETRIES:
+                        break
+                except OSError as e:
+                    last_error = e
                     break
-            except (socket.timeout, TimeoutError, http.client.IncompleteRead, http.client.RemoteDisconnected, ConnectionError) as e:
-                last_error = e
-                if attempt > self.MAX_RETRIES:
+                except Exception as e:
+                    last_error = e
                     break
-            except OSError as e:
-                last_error = e
-                break
-            except Exception as e:
-                last_error = e
-                break
-            if not self._sleep_with_cancel(min(2 ** (attempt - 1), 8)):
-                self.download_canceled.emit(self.part_path, self._partial_size())
-                return
-        message = str(last_error) if last_error else '未知错误'
-        if isinstance(last_error, urllib.error.HTTPError):
-            message = f'GitHub 返回错误：HTTP {last_error.code}'
-        elif isinstance(last_error, urllib.error.URLError):
-            message = f'网络连接失败（已尝试环境代理和 Windows 系统代理/PAC）：{last_error.reason}'
-        if isinstance(last_error, UpdateDownloadIntegrityError):
-            # 内容校验失败：临时文件已在 _download_once 内清理（内容错误续传无意义）
-            cleanup_error = self._reset_partial()
-            if cleanup_error is not None:
-                message += (
-                    f'\n下载临时文件未能清理：{self.part_path}'
-                    f'\n{cleanup_error}'
-                )
-        else:
-            # 网络类失败保留 .part：与取消路径语义一致，下次下载同一地址自动断点续传，
-            # 避免大文件在弱网下反复从头下载
-            if self._partial_size():
-                message += f'\n已保留部分下载文件 {os.path.basename(self.part_path)}，重新下载时将自动续传'
-        self.download_failed.emit(message)
+                if not self._sleep_with_cancel(min(2 ** (attempt - 1), 8)):
+                    self.download_canceled.emit(self.part_path, self._partial_size())
+                    return
+            message = str(last_error) if last_error else '未知错误'
+            if isinstance(last_error, urllib.error.HTTPError):
+                message = f'GitHub 返回错误：HTTP {last_error.code}'
+            elif isinstance(last_error, urllib.error.URLError):
+                message = f'网络连接失败（已尝试环境代理和 Windows 系统代理/PAC）：{last_error.reason}'
+            if isinstance(last_error, UpdateDownloadIntegrityError):
+                # 内容校验失败：临时文件已在 _download_once 内清理（内容错误续传无意义）
+                cleanup_error = self._reset_partial()
+                if cleanup_error is not None:
+                    message += (
+                        f'\n下载临时文件未能清理：{self.part_path}'
+                        f'\n{cleanup_error}'
+                    )
+            else:
+                # 网络类失败保留 .part：与取消路径语义一致，下次下载同一地址自动断点续传，
+                # 避免大文件在弱网下反复从头下载
+                if self._partial_size():
+                    message += f'\n已保留部分下载文件 {os.path.basename(self.part_path)}，重新下载时将自动续传'
+            self.download_failed.emit(message)
+        finally:
+            self._release_part_claim()
 
 
 class ArchiveExtractThread(QThread):
@@ -2833,7 +3729,8 @@ class ArchiveExtractThread(QThread):
     status_changed = pyqtSignal(str)
     extract_completed = pyqtSignal(str)
     extract_failed = pyqtSignal(str)
-    extract_canceled = pyqtSignal()
+    extract_canceled = pyqtSignal(str)
+    cleanup_warning = pyqtSignal(str)
 
     def __init__(self, archive_path, sevenzip=None, parent=None):
         super().__init__(parent)
@@ -2854,6 +3751,11 @@ class ArchiveExtractThread(QThread):
                 pass
 
     def run(self):
+        warnings = []
+
+        def collect_warning(message):
+            warnings.append(message)
+
         try:
             destination = _transactional_extract_archive(
                 self.archive_path,
@@ -2861,11 +3763,15 @@ class ArchiveExtractThread(QThread):
                 is_canceled=self.isInterruptionRequested,
                 progress_callback=self.status_changed.emit,
                 process_callback=self._set_process,
+                cleanup_warning_callback=collect_warning,
             )
             # 提交是最后一个原子步骤；一旦返回，磁盘结果已成功，之后到达的取消不能改报失败。
+            for warning in warnings:
+                self.cleanup_warning.emit(warning)
             self.extract_completed.emit(destination)
-        except ArchiveExtractionCanceled:
-            self.extract_canceled.emit()
+        except ArchiveExtractionCanceled as error:
+            message = str(error) or (warnings[-1] if warnings else '')
+            self.extract_canceled.emit(message)
         except Exception as e:
             self.extract_failed.emit(str(e))
         finally:
@@ -2944,16 +3850,75 @@ def _run_with_progress(title, work):
     return thread.value
 
 
+def _check_office_zip_budget(file_path):
+    """检查 XLSX/XLSM/DOCX 的输入大小与 ZIP 展开量，超限时抛 ArchiveSafetyError。"""
+    file_size = os.path.getsize(file_path)
+    if file_size > PREVIEW_OFFICE_MAX_INPUT_BYTES:
+        limit_mib = PREVIEW_OFFICE_MAX_INPUT_BYTES / (1024 * 1024)
+        raise ArchiveSafetyError(
+            f'文件大小超过预览上限（{limit_mib:g} MiB），请用原应用打开'
+        )
+    _check_zip_preview_budget(file_path)
+    import zipfile
+    total = 0
+    with zipfile.ZipFile(file_path) as archive:
+        for info in archive.infolist():
+            size = max(0, info.file_size)
+            if size > PREVIEW_OFFICE_MAX_ENTRY_UNCOMPRESSED_BYTES:
+                limit_mib = PREVIEW_OFFICE_MAX_ENTRY_UNCOMPRESSED_BYTES / (1024 * 1024)
+                raise ArchiveSafetyError(
+                    f'文件内单项内容展开后超过 {limit_mib:g} MiB，请用原应用打开'
+                )
+            if (
+                info.filename.lower().endswith('sharedstrings.xml')
+                and size > PREVIEW_OFFICE_MAX_SHARED_STRINGS_BYTES
+            ):
+                limit_mib = PREVIEW_OFFICE_MAX_SHARED_STRINGS_BYTES / (1024 * 1024)
+                raise ArchiveSafetyError(
+                    f'共享字符串内容超过 {limit_mib:g} MiB，请用原应用打开'
+                )
+            total += size
+            if total > PREVIEW_OFFICE_MAX_TOTAL_UNCOMPRESSED_BYTES:
+                limit_mib = PREVIEW_OFFICE_MAX_TOTAL_UNCOMPRESSED_BYTES / (1024 * 1024)
+                raise ArchiveSafetyError(
+                    f'文件展开总量超过 {limit_mib:g} MiB，请用原应用打开'
+                )
+
+
 def _read_pdf_preview(file_path):
+    # 输入大小与 3 页上限只约束文件规模；PyPDF2 单页 extract_text 仍可能先分配
+    # 与该页内容相当的临时内存，无法在解析前精确限制。超大/异常 PDF 请用阅读器打开。
     if not PdfReader:
         return 'PDF文件预览功能需要安装PyPDF2库'
     content = f'PDF文件: {os.path.basename(file_path)}\n\n'
     try:
+        file_size = os.path.getsize(file_path)
+        if file_size > PREVIEW_PDF_MAX_INPUT_BYTES:
+            limit_mib = PREVIEW_PDF_MAX_INPUT_BYTES / (1024 * 1024)
+            return content + f'文件大小超过预览上限（{limit_mib:g} MiB），请用 PDF 阅读器打开。'
+        remaining = PREVIEW_DOCUMENT_MAX_CHARS
         with open(file_path, 'rb') as stream:
             reader = PdfReader(stream)
             content += f'页数: {len(reader.pages)}\n\n'
             for i, page in enumerate(reader.pages[:PREVIEW_PDF_PAGES]):
-                content += f'第 {i+1} 页:\n{page.extract_text()}\n\n'
+                try:
+                    page_text = page.extract_text() or ''
+                except Exception as error:
+                    page_text = f'PDF读取错误: {error}'
+                page_truncated = False
+                if len(page_text) > PREVIEW_PDF_MAX_PAGE_CHARS:
+                    page_text = page_text[:PREVIEW_PDF_MAX_PAGE_CHARS]
+                    page_truncated = True
+                if len(page_text) > remaining:
+                    page_text = page_text[:remaining]
+                    page_truncated = True
+                content += f'第 {i+1} 页:\n{page_text}\n\n'
+                remaining -= len(page_text)
+                if page_truncated:
+                    content += '（本页内容过长，已截断。）\n\n'
+                if remaining <= 0:
+                    content += '内容过长，已截断显示。请用 PDF 阅读器打开查看完整内容。\n\n'
+                    break
     except Exception as error:
         content += f'PDF读取错误: {error}'
     return content
@@ -2968,20 +3933,50 @@ def _read_excel_preview(file_path, ext):
             return 'Excel宏文件预览功能需要安装openpyxl库' if is_macro else 'Excel文件预览功能需要安装openpyxl库'
         content = (f'Excel宏文件: {os.path.basename(file_path)}\n\n' if is_macro
                    else f'Excel文件: {os.path.basename(file_path)}\n\n')
+        if os.path.isfile(file_path):
+            try:
+                _check_office_zip_budget(file_path)
+            except ArchiveSafetyError as error:
+                return content + str(error)
+            except OSError as error:
+                return content + f'Excel读取错误: {error}'
         workbook = None
         try:
             workbook = load_workbook(file_path, read_only=True, keep_vba=False)
+            remaining = PREVIEW_DOCUMENT_MAX_CHARS
+            truncated = False
             for sheet_name in workbook.sheetnames[:PREVIEW_EXCEL_MAX_SHEETS]:
+                if remaining <= 0:
+                    truncated = True
+                    break
                 content += f'工作表: {sheet_name}\n'
+                remaining -= len(sheet_name) + 5
                 worksheet = workbook[sheet_name]
                 for row in worksheet.iter_rows(
                     min_row=1, max_row=PREVIEW_EXCEL_MAX_ROWS,
                     max_col=PREVIEW_EXCEL_MAX_COLUMNS, values_only=True,
                 ):
-                    content += '\t'.join(
-                        str(cell) if cell is not None else '' for cell in row[:PREVIEW_EXCEL_MAX_COLUMNS]
-                    ) + '\n'
+                    if remaining <= 0:
+                        truncated = True
+                        break
+                    cells = []
+                    for cell in row[:PREVIEW_EXCEL_MAX_COLUMNS]:
+                        text = str(cell) if cell is not None else ''
+                        if len(text) > PREVIEW_EXCEL_MAX_CELL_CHARS:
+                            text = text[:PREVIEW_EXCEL_MAX_CELL_CHARS]
+                            truncated = True
+                        if len(text) > remaining:
+                            text = text[:remaining]
+                            truncated = True
+                        cells.append(text)
+                        remaining -= len(text)
+                    line = '\t'.join(cells) + '\n'
+                    content += line
+                    remaining -= len(line) - sum(len(cell) for cell in cells)
                 content += '\n'
+                remaining -= 1
+            if truncated:
+                content += '内容过长，已截断显示。请用原应用打开查看完整内容。\n'
         except Exception as error:
             content += ('Excel宏文件读取错误: %s' % error) if is_macro else ('Excel读取错误: %s' % error)
         finally:
@@ -2994,20 +3989,43 @@ def _read_excel_preview(file_path, ext):
     if not xlrd:
         return 'Excel 97-2003文件预览功能需要安装xlrd库'
     content = f'Excel文件(97-2003): {os.path.basename(file_path)}\n\n'
+    if os.path.isfile(file_path) and os.path.getsize(file_path) > PREVIEW_XLS_MAX_BYTES:
+        return content + '文件较大，请用 Excel 打开。'
     workbook = None
     try:
         workbook = xlrd.open_workbook(file_path)
+        remaining = PREVIEW_DOCUMENT_MAX_CHARS
+        truncated = False
         for sheet_idx in range(min(workbook.nsheets, PREVIEW_EXCEL_MAX_SHEETS)):
+            if remaining <= 0:
+                truncated = True
+                break
             sheet = workbook.sheet_by_index(sheet_idx)
             content += f'工作表: {sheet.name}\n'
+            remaining -= len(sheet.name) + 5
             max_rows = min(sheet.nrows, PREVIEW_EXCEL_MAX_ROWS)
             for row_idx in range(max_rows):
-                row_data = [
-                    str(sheet.cell(row_idx, col_idx).value)
-                    for col_idx in range(min(sheet.ncols, PREVIEW_EXCEL_MAX_COLUMNS))
-                ]
-                content += '\t'.join(row_data) + '\n'
+                if remaining <= 0:
+                    truncated = True
+                    break
+                row_data = []
+                for col_idx in range(min(sheet.ncols, PREVIEW_EXCEL_MAX_COLUMNS)):
+                    text = str(sheet.cell(row_idx, col_idx).value)
+                    if len(text) > PREVIEW_EXCEL_MAX_CELL_CHARS:
+                        text = text[:PREVIEW_EXCEL_MAX_CELL_CHARS]
+                        truncated = True
+                    if len(text) > remaining:
+                        text = text[:remaining]
+                        truncated = True
+                    row_data.append(text)
+                    remaining -= len(text)
+                line = '\t'.join(row_data) + '\n'
+                content += line
+                remaining -= len(line) - sum(len(cell) for cell in row_data)
             content += '\n'
+            remaining -= 1
+        if truncated:
+            content += '内容过长，已截断显示。请用原应用打开查看完整内容。\n'
     except Exception as error:
         content += f'Excel读取错误: {error}'
     finally:
@@ -3024,10 +4042,31 @@ def _read_word_preview(file_path, ext):
         if not Document:
             return 'Word文件预览功能需要安装python-docx库'
         content = f'Word文件: {os.path.basename(file_path)}\n\n'
+        if os.path.isfile(file_path):
+            try:
+                _check_office_zip_budget(file_path)
+            except ArchiveSafetyError as error:
+                return content + str(error)
+            except OSError as error:
+                return content + f'Word读取错误: {error}'
         try:
             doc = Document(file_path)
+            remaining = PREVIEW_DOCUMENT_MAX_CHARS
+            truncated = False
             for para in doc.paragraphs[:PREVIEW_DOCX_PARAGRAPHS]:
-                content += para.text + '\n'
+                text = para.text or ''
+                if len(text) > PREVIEW_DOCX_MAX_PARAGRAPH_CHARS:
+                    text = text[:PREVIEW_DOCX_MAX_PARAGRAPH_CHARS]
+                    truncated = True
+                if len(text) > remaining:
+                    text = text[:remaining]
+                    truncated = True
+                content += text + '\n'
+                remaining -= len(text) + 1
+                if remaining <= 0 or truncated:
+                    break
+            if truncated:
+                content += '内容过长，已截断显示。请用原应用打开查看完整内容。\n'
         except Exception as error:
             content += f'Word读取错误: {error}'
         return content
@@ -3064,6 +4103,136 @@ def _read_word_preview(file_path, ext):
     return content
 
 
+_ZIP_EOCD_SIGNATURE = b'PK\x05\x06'
+_ZIP64_LOCATOR_SIGNATURE = b'PK\x06\x07'
+_ZIP64_EOCD_SIGNATURE = b'PK\x06\x06'
+
+
+def _find_zip_end_record(tail):
+    """在文件尾部查找注释长度与文件末尾一致的 EOCD，返回相对偏移或 None。"""
+    index = tail.rfind(_ZIP_EOCD_SIGNATURE)
+    while index != -1:
+        if index + 22 <= len(tail):
+            comment_length = struct.unpack_from('<H', tail, index + 20)[0]
+            if index + 22 + comment_length == len(tail):
+                return index
+        index = tail.rfind(_ZIP_EOCD_SIGNATURE, 0, index)
+    return None
+
+
+def _read_zip_preview_directory_summary(file_path):
+    """在 zipfile 解析前读取 ZIP 目录规模，返回 (条目数, 中央目录字节数, 目录偏移)。
+
+    只读文件尾部和少量 ZIP64 记录，不构造 ZipFile、不解压。无法确认结构一致性时
+    抛 ArchiveSafetyError，由预览层安全跳过并显示原因。
+    """
+    file_size = os.path.getsize(file_path)
+    if file_size < 22:
+        raise ArchiveSafetyError('ZIP 文件过小或已损坏，已跳过预览')
+    # EOCD(22) + 最大注释(65535) + ZIP64 locator(20)
+    tail_size = min(file_size, 22 + 65535 + 20)
+    with open(file_path, 'rb') as stream:
+        stream.seek(file_size - tail_size)
+        tail = stream.read(tail_size)
+    eocd_rel = _find_zip_end_record(tail)
+    if eocd_rel is None:
+        raise ArchiveSafetyError('无法定位 ZIP 目录记录，已跳过预览')
+    eocd_abs = file_size - len(tail) + eocd_rel
+    (
+        disk_number,
+        cd_disk,
+        entries_this_disk,
+        total_entries,
+        cd_size,
+        cd_offset,
+        _comment_length,
+    ) = struct.unpack_from('<HHHHIIH', tail, eocd_rel + 4)
+    needs_zip64 = (
+        disk_number == 0xFFFF
+        or cd_disk == 0xFFFF
+        or entries_this_disk == 0xFFFF
+        or total_entries == 0xFFFF
+        or cd_size == 0xFFFFFFFF
+        or cd_offset == 0xFFFFFFFF
+    )
+    if needs_zip64:
+        locator_rel = eocd_rel - 20
+        if locator_rel < 0 or tail[locator_rel:locator_rel + 4] != _ZIP64_LOCATOR_SIGNATURE:
+            raise ArchiveSafetyError('ZIP64 目录记录不完整，已跳过预览')
+        zip64_eocd_offset = struct.unpack_from('<Q', tail, locator_rel + 8)[0]
+        if zip64_eocd_offset + 56 > file_size:
+            raise ArchiveSafetyError('ZIP64 目录记录超出文件范围，已跳过预览')
+        with open(file_path, 'rb') as stream:
+            stream.seek(zip64_eocd_offset)
+            record = stream.read(56)
+        if len(record) < 56 or record[:4] != _ZIP64_EOCD_SIGNATURE:
+            raise ArchiveSafetyError('ZIP64 目录记录无效，已跳过预览')
+        disk_number = struct.unpack_from('<I', record, 16)[0]
+        cd_disk = struct.unpack_from('<I', record, 20)[0]
+        entries_this_disk = struct.unpack_from('<Q', record, 24)[0]
+        total_entries = struct.unpack_from('<Q', record, 32)[0]
+        cd_size = struct.unpack_from('<Q', record, 40)[0]
+        cd_offset = struct.unpack_from('<Q', record, 48)[0]
+    if disk_number != 0 or cd_disk != 0 or entries_this_disk != total_entries:
+        raise ArchiveSafetyError('ZIP 为分卷或目录记录不一致，已跳过预览')
+    if cd_offset + cd_size > file_size:
+        raise ArchiveSafetyError('ZIP 中央目录偏移超出文件范围，已跳过预览')
+    if total_entries == 0 and cd_size != 0:
+        raise ArchiveSafetyError('ZIP 目录记录与条目数不一致，已跳过预览')
+    if total_entries and cd_size < total_entries * 46:
+        raise ArchiveSafetyError('ZIP 目录记录与条目数不一致，已跳过预览')
+    return total_entries, cd_size, cd_offset
+
+
+def _validate_zip_central_directory(file_path, cd_offset, cd_size, declared_entries):
+    """在预算内扫描中央目录记录，确认实际记录数与 EOCD/ZIP64 声明一致。"""
+    count = 0
+    consumed = 0
+    with open(file_path, 'rb') as stream:
+        stream.seek(cd_offset)
+        while consumed < cd_size:
+            header = stream.read(min(46, cd_size - consumed))
+            if len(header) < 46 or header[:4] != b'PK\x01\x02':
+                raise ArchiveSafetyError(
+                    'ZIP 中央目录记录不完整或与声明不一致，已跳过预览'
+                )
+            name_len, extra_len, comment_len = struct.unpack_from('<HHH', header, 28)
+            record_size = 46 + name_len + extra_len + comment_len
+            if consumed + record_size > cd_size:
+                raise ArchiveSafetyError(
+                    'ZIP 中央目录记录与声明大小不一致，已跳过预览'
+                )
+            skip = record_size - 46
+            if skip:
+                stream.seek(skip, os.SEEK_CUR)
+            consumed += record_size
+            count += 1
+            if count > PREVIEW_ZIP_MAX_PARSE_ENTRIES:
+                raise ArchiveSafetyError(
+                    f'ZIP 条目数超过预览解析上限（{PREVIEW_ZIP_MAX_PARSE_ENTRIES}），'
+                    '已跳过预览，请用压缩软件打开'
+                )
+    if consumed != cd_size or count != declared_entries:
+        raise ArchiveSafetyError('ZIP 中央目录条目数与记录不一致，已跳过预览')
+    return count
+
+
+def _check_zip_preview_budget(file_path):
+    """超过解析预算时在 zipfile 解析中央目录前拒绝预览。"""
+    total_entries, cd_size, cd_offset = _read_zip_preview_directory_summary(file_path)
+    if cd_size > PREVIEW_ZIP_MAX_CENTRAL_DIRECTORY_BYTES:
+        limit_mib = PREVIEW_ZIP_MAX_CENTRAL_DIRECTORY_BYTES / (1024 * 1024)
+        raise ArchiveSafetyError(
+            f'ZIP 中央目录超过预览解析上限（{limit_mib:g} MiB），已跳过预览，请用压缩软件打开'
+        )
+    if total_entries > PREVIEW_ZIP_MAX_PARSE_ENTRIES:
+        raise ArchiveSafetyError(
+            f'ZIP 条目数超过预览解析上限（{PREVIEW_ZIP_MAX_PARSE_ENTRIES}），已跳过预览，请用压缩软件打开'
+        )
+    _validate_zip_central_directory(file_path, cd_offset, cd_size, total_entries)
+    return total_entries, cd_size
+
+
 class ArchivePreviewThread(QThread):
     preview_ready = pyqtSignal(str)
 
@@ -3096,8 +4265,18 @@ class ArchivePreviewThread(QThread):
                 count = max(count, PREVIEW_ARCHIVE_MAX_ENTRIES + 1)
         else:
             import zipfile
+            identity_before = _created_snapshot(path)
+            entry_count, _cd_size = _check_zip_preview_budget(path)
+            if _created_snapshot(path) != identity_before:
+                raise ArchiveSafetyError('ZIP 文件在预检后发生变化，已跳过预览')
             with zipfile.ZipFile(path) as archive:
                 entries = archive.infolist()
+                if len(entries) != entry_count:
+                    raise ArchiveSafetyError(
+                        'ZIP 中央目录条目数与记录不一致，已跳过预览'
+                    )
+                if _created_snapshot(path) != identity_before:
+                    raise ArchiveSafetyError('ZIP 文件在预检后发生变化，已跳过预览')
                 count = len(entries)
                 files = [(_decode_zip_name(item.filename, item.flag_bits), item.file_size, item.is_dir())
                          for item in entries[:PREVIEW_ARCHIVE_MAX_ENTRIES]]
@@ -4606,8 +5785,8 @@ class WizardDialog(QDialog):
             <p>在右侧文件树中单击文本、PDF、Excel、Word 或图片，可在下方预览区查看内容。视频预览默认不启用。</p>
             <ul>
             <li>要看视频截图，请单击「显示预览」，或在预览设置中启用</li>
-            <li>文本超过 1MB 只显示开头。.docx 只显示前 20 段。.doc 只抽出其中的英文字符，中文请用 Word 打开</li>
-            <li>压缩包（.zip/.rar/.7z）以树状结构显示内容；预览限制为最多 5000 项、树文本约 200 万字符</li>
+            <li>文本超过 1MB 只显示开头。.docx 只显示前 20 段；Excel 最多 20 个工作表、每表 10 行和前 64 列；PDF 只读前 3 页。.doc 只抽出其中的英文字符，中文请用 Word 打开</li>
+            <li>压缩包（.zip/.rar/.7z）以树状结构显示内容；预览限制为最多 5000 项、树文本约 200 万字符。ZIP 中央目录或条目数超过解析预算时会跳过预览并说明原因，请用压缩软件打开</li>
             </ul>
             <p>如需预览或解压 <code>.rar</code> / <code>.7z</code>，请在 <b>设置 → 7-Zip路径设置</b> 中勾选启用，并指定官方 <code>7z.exe</code>。<code>.zip</code> 不受此开关影响。</p>
             <p><b>双击</b>文件用系统默认程序打开；切换到<b>元数据</b>标签可查看文件详情。</p>
@@ -4621,16 +5800,16 @@ class WizardDialog(QDialog):
             <p>文件树支持按住 <b>Ctrl</b> / <b>Shift</b> 多选，再进行批量操作：</p>
             <ul>
             <li><b>Ctrl+C / 右键复制</b>：复制到剪贴板，可在资源管理器粘贴，也保留程序内“粘贴副本”</li>
-            <li><b>Ctrl+V / 右键粘贴副本</b>：可粘贴程序内或资源管理器复制的本地文件/文件夹，自动处理重名</li>
+            <li><b>Ctrl+V / 右键粘贴副本</b>：可粘贴程序内或资源管理器复制的本地文件/文件夹，自动处理重名。多选时 Ctrl+V 粘贴到当前项目根目录；右键菜单只在单个项目或空白处提供粘贴副本</li>
             <li><b>F2 / 右键重命名</b>：重命名单个文件</li>
-            <li><b>右键保存版本</b>：为文件生成日期版本副本（如 S1200-10_20260708.dsn），按当前最大后缀继续递增</li>
+            <li><b>保存版本（右键或编辑菜单）</b>：为单个可用普通文件生成日期版本副本（如 S1200-10_20260708.dsn），按当前最大后缀继续递增；文件夹、多选或搜索隐藏文件树时不启用</li>
             <li><b>右键归档到old文件夹</b>：将选中文件移入同目录下的 old/ 文件夹（自动创建），支持多选</li>
             <li><b>右键在资源管理器中显示</b>：打开资源管理器并选中该项</li>
             <li><b>编辑菜单 → 复制完整路径 / 复制相对路径</b>：复制为纯文本；项目列表右键另有「复制路径」</li>
             <li><b>Ctrl+Z / 撤回</b>：撤回最近一次重命名、粘贴副本、保存版本、创建压缩包或归档到 old/</li>
             <li><b>占用分析</b>：列出当前项目最大的文件，双击即可在资源管理器中定位</li>
             <li>搜索时双击结果回到文件树，再执行复制、重命名或删除。切换项目后需重新选择文件。</li>
-            <li>复制、保存版本和 ZIP 创建不会覆盖已有文件。校验时会再次读取源文件，请等操作完成后再修改。</li>
+            <li>复制、保存版本和 ZIP 创建不会覆盖已有文件。校验时会再次读取源文件，请等操作完成后再修改。目标目录被替换、文件正被预览或其他程序占用时会中止并提示，请关闭占用或重新选择目标后重试。</li>
             <li><b>Delete</b>：移入回收站</li>
             <li>右键还可“添加到 zip 压缩包”“智能解压”</li>
             </ul>
@@ -4719,6 +5898,71 @@ class WizardDialog(QDialog):
             self.accept()
 
 
+PREVIEW_MAX_ACTIVE_TASKS = 2
+PREVIEW_THREAD_ATTRS = (
+    '_content_preview_thread',
+    '_archive_preview_thread',
+    '_video_thumb_thread',
+)
+
+
+def _preview_thread_running(thread):
+    try:
+        return bool(thread.isRunning())
+    except RuntimeError:
+        return False
+
+
+def _running_preview_threads(window):
+    """统计当前实际运行的预览线程，含已请求取消但尚未退出的线程。"""
+    threads = []
+    seen = set()
+    for attr in PREVIEW_THREAD_ATTRS:
+        thread = getattr(window, attr, None)
+        if thread is not None and id(thread) not in seen:
+            seen.add(id(thread))
+            threads.append(thread)
+    for thread in getattr(window, '_zombie_threads', []) or []:
+        if isinstance(thread, (PreviewReadThread, ArchivePreviewThread, VideoFrameThread)):
+            if id(thread) not in seen:
+                seen.add(id(thread))
+                threads.append(thread)
+    return [thread for thread in threads if _preview_thread_running(thread)]
+
+
+def _cancel_current_preview_threads(window):
+    for attr in PREVIEW_THREAD_ATTRS:
+        thread = getattr(window, attr, None)
+        if thread is not None:
+            setattr(window, attr, None)
+            window._safe_stop_thread(thread, wait=False)
+
+
+def _invalidate_preview_requests(window):
+    """使所有已发出/等待中的预览请求失效，并取消当前预览线程。"""
+    window._preview_generation = getattr(window, '_preview_generation', 0) + 1
+    window._queued_content_preview = None
+    _cancel_current_preview_threads(window)
+    timer = getattr(window, '_preview_timer', None)
+    if timer is not None:
+        try:
+            if timer.isActive():
+                timer.stop()
+        except RuntimeError:
+            pass
+    window._scheduled_preview_path = None
+    return window._preview_generation
+
+
+def _enqueue_preview_request(window, generation, request):
+    if generation != getattr(window, '_preview_generation', 0):
+        return
+    if len(_running_preview_threads(window)) >= PREVIEW_MAX_ACTIVE_TASKS:
+        window._queued_content_preview = (generation, request)
+        return
+    window._start_preview_now(request)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -4753,6 +5997,10 @@ class MainWindow(QMainWindow):
         self._close_after_extract_cancel = False
         # 等待超时仍在运行的线程挂入此列表，finished 后自动清理（绝不销毁运行中的 QThread）
         self._zombie_threads = []
+        # 预览请求代次与唯一等待请求；新请求使旧结果失效（含 A→B→A）
+        self._preview_generation = 0
+        self._queued_content_preview = None
+        self._content_preview_path = None
         # 关闭重试标志：等待后台线程结束时置 True，防止重复触发重试
         self._closing_pending = False
 
@@ -5147,7 +6395,15 @@ class MainWindow(QMainWindow):
         ext = os.path.splitext(file_path)[1].lower() if file_path else ''
         current_folder = getattr(self, 'current_folder', None)
         has_folder = bool(current_folder) and os.path.exists(current_folder)
-        can_paste = not self.file_tree.isHidden() and self._has_pasteable_clipboard() and (single or (count == 0 and has_folder))
+        tree_visible = not self.file_tree.isHidden()
+        can_save_version = (
+            single and tree_visible and _is_usable_regular_file(file_path)
+        )
+        can_paste = (
+            not self.file_tree.isHidden()
+            and self._has_pasteable_clipboard()
+            and (single or (has_folder and count != 1))
+        )
         enabled = {
             self.edit_copy_action: count > 0,
             self.edit_copy_full_action: count > 0,
@@ -5156,7 +6412,7 @@ class MainWindow(QMainWindow):
             self.edit_zip_action: count > 0,
             self.edit_paste_action: can_paste,
             self.edit_rename_action: single,
-            self.edit_save_version_action: single,
+            self.edit_save_version_action: can_save_version,
             self.edit_terminal_action: single and is_dir,
             self.edit_extract_action: single and ext in ARCHIVE_EXTS,
             self.edit_archive_action: count > 0,
@@ -5212,16 +6468,15 @@ class MainWindow(QMainWindow):
     def _edit_paste_copy(self):
         if self.file_tree.isHidden():
             return
-        selected_paths = self._get_selected_file_paths()
-        if len(selected_paths) > 1:
+        target, multi_selected = _resolve_paste_target(self)
+        if not target:
             return
-        if len(selected_paths) == 1:
-            self.paste_copy(selected_paths[0])
-            return
-        if self.current_folder and os.path.exists(self.current_folder):
-            self.paste_copy(self.current_folder)
-        else:
+        if not os.path.exists(target):
             QMessageBox.warning(self, "警告", "请先选择一个项目文件夹")
+            return
+        if multi_selected:
+            self.statusBar().showMessage("已选择多个项目，将粘贴到当前项目文件夹")
+        self.paste_copy(target)
 
     def _edit_rename(self):
         selected_paths = self._get_selected_file_paths()
@@ -5232,8 +6487,10 @@ class MainWindow(QMainWindow):
 
     def _edit_save_version(self):
         selected_paths = self._get_selected_file_paths()
-        if len(selected_paths) == 1:
-            self.save_file_version(selected_paths[0])
+        if len(selected_paths) != 1 or not _is_usable_regular_file(selected_paths[0]):
+            self.statusBar().showMessage('请选择单个可用文件再保存版本')
+            return
+        self.save_file_version(selected_paths[0])
 
     def _edit_open_terminal(self):
         selected_paths = self._get_selected_file_paths()
@@ -5479,19 +6736,47 @@ class MainWindow(QMainWindow):
                 raise OSError('其他窗口正在保存或目录不可写，请稍后重试。')
             is_settings = file_path == getattr(self, 'CONFIG_FILE', None)
             is_comments = file_path == getattr(self, 'COMMENTS_FILE', None)
-            if is_settings and _read_sidecar(file_path) != self._settings_base:
+            initial_raw = _read_sidecar(file_path)
+            if is_settings and initial_raw != self._settings_base:
                 raise ValueError('配置已被其他窗口修改，未覆盖。请重新打开后再编辑。')
+            local_data = data
+            initial_remote = None
             if is_comments:
-                remote = _parse_comments(_read_sidecar(file_path))
-                data = _merge_comments(self._comments_base, data, remote)
+                initial_remote = _parse_comments(initial_raw)
+                data = _merge_comments(self._comments_base, local_data, initial_remote)
             payload = json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8')
+            # 固定短前缀，避免长配置文件名的临时名超过单段长度上限
             fd, tmp_path = tempfile.mkstemp(
-                prefix='.' + base_name + '.', suffix='.tmp', dir=directory
+                prefix='.seavo-json-', suffix='.tmp', dir=directory
             )
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
+            # 写入临时文件后再复核最初读取的磁盘版本：不遵守 QLockFile 的外部
+            # 编辑器可能已改写/删除文件；二次检查缩小竞态窗口，但不是跨进程绝对原子。
+            if is_settings:
+                if _read_sidecar(file_path) != initial_raw:
+                    raise ValueError('配置在保存期间被其他程序修改，未覆盖。请重新打开后再编辑。')
+            if is_comments:
+                for attempt in range(3):
+                    current_raw = _read_sidecar(file_path)
+                    if current_raw is None and initial_raw is not None:
+                        raise ValueError('注释文件已被其他程序删除，未覆盖。请重新打开后再编辑。')
+                    current_remote = _parse_comments(current_raw)
+                    if current_remote == initial_remote:
+                        break
+                    merged = _merge_comments(self._comments_base, local_data, current_remote)
+                    payload = json.dumps(merged, ensure_ascii=False, indent=2).encode('utf-8')
+                    with open(tmp_path, 'wb') as stream:
+                        stream.write(payload)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    data = merged
+                    initial_remote = current_remote
+                    initial_raw = current_raw
+                else:
+                    raise ValueError('注释文件持续被其他程序修改，未覆盖。请稍后重新保存。')
             if sys.platform == 'win32' and os.path.exists(file_path):
                 attrs = os.stat(file_path).st_file_attributes
                 if attrs & FILE_ATTRIBUTE_READONLY:
@@ -6296,25 +7581,10 @@ class MainWindow(QMainWindow):
     def paste_to_selected_target(self):
         if self.file_tree.isHidden():
             return False
-        target = self.current_folder
-        selected_paths = self._get_selected_file_paths()
-        if len(selected_paths) == 1:
-            selected_path = selected_paths[0]
-            if os.path.isdir(selected_path):
-                target = selected_path
-            else:
-                target = os.path.dirname(selected_path)
-        elif len(selected_paths) > 1:
-            self.statusBar().showMessage("已选择多个项目，将粘贴到当前项目文件夹")
-        else:
-            selected_path = self._get_primary_selected_file_path()
-            if selected_path:
-                if os.path.isdir(selected_path):
-                    target = selected_path
-                else:
-                    target = os.path.dirname(selected_path)
-
+        target, multi_selected = _resolve_paste_target(self)
         if target and os.path.exists(target):
+            if multi_selected:
+                self.statusBar().showMessage("已选择多个项目，将粘贴到当前项目文件夹")
             self.paste_copy(target)
             return True
         return False
@@ -6333,7 +7603,7 @@ class MainWindow(QMainWindow):
         """Write one selected path, excluding the output archive and duplicates."""
         excluded_keys = excluded_paths if excluded_paths is not None else set()
         if seen_arcnames is None:
-            seen_arcnames = set()
+            seen_arcnames = {}
         if is_canceled is None:
             is_canceled = lambda: False
         if is_canceled():
@@ -6345,15 +7615,13 @@ class MainWindow(QMainWindow):
             raise ValueError(f'不能将链接或重解析点打入压缩包：{source_path}')
         if os.path.isfile(source_path):
             arcname = os.path.relpath(source_path, base_dir).replace('\\', '/')
-            if arcname in seen_arcnames:
+            if not _record_zip_member(seen_arcnames, arcname, source_path):
                 return
-            seen_arcnames.add(arcname)
             _write_zip_member(zf, source_path, arcname, is_canceled)
             return
 
         folder_arcname = os.path.relpath(source_path, base_dir).replace('\\', '/') + '/'
-        if folder_arcname not in seen_arcnames:
-            seen_arcnames.add(folder_arcname)
+        if _record_zip_member(seen_arcnames, folder_arcname, source_path):
             zf.writestr(folder_arcname, '')
         def fail_walk(error):
             raise error
@@ -6372,8 +7640,7 @@ class MainWindow(QMainWindow):
             for dir_name in dirs:
                 dir_path = os.path.join(root, dir_name)
                 dir_arcname = os.path.relpath(dir_path, base_dir).replace('\\', '/') + '/'
-                if dir_arcname not in seen_arcnames:
-                    seen_arcnames.add(dir_arcname)
+                if _record_zip_member(seen_arcnames, dir_arcname, dir_path):
                     zf.writestr(dir_arcname, '')
             for file_name in files:
                 if is_canceled():
@@ -6384,9 +7651,8 @@ class MainWindow(QMainWindow):
                 if not _zip_path_allowed(file_path, skipped):
                     continue
                 arcname = os.path.relpath(file_path, base_dir).replace('\\', '/')
-                if arcname in seen_arcnames:
+                if not _record_zip_member(seen_arcnames, arcname, file_path):
                     continue
-                seen_arcnames.add(arcname)
                 _write_zip_member(zf, file_path, arcname, is_canceled)
 
     def _move_paths_to_recycle(self, file_paths):
@@ -6462,7 +7728,7 @@ class MainWindow(QMainWindow):
                 _send_path_to_recycle_strict(path, backend=backend)
                 successes.append(path)
             except OSError as e:
-                failures.append((path, _format_os_error(e)))
+                failures.append((path, _format_file_operation_error(e)))
             except Exception as e:
                 failures.append((path, str(e)))
 
@@ -6571,7 +7837,10 @@ class MainWindow(QMainWindow):
             if thread in self._zombie_threads:
                 self._zombie_threads.remove(thread)
                 thread.deleteLater()
-                if isinstance(thread, PreviewReadThread) and getattr(self, '_queued_content_preview', None):
+                if (
+                    isinstance(thread, (PreviewReadThread, ArchivePreviewThread, VideoFrameThread))
+                    and getattr(self, '_queued_content_preview', None)
+                ):
                     QTimer.singleShot(0, self._resume_content_preview)
 
         thread.finished.connect(cleanup, Qt.QueuedConnection)
@@ -6684,8 +7953,7 @@ class MainWindow(QMainWindow):
             self._safe_stop_thread(update_thread, wait=False)
             self.update_download_thread = None
         # 其余线程统一处理
-        self._cancel_pending_preview()
-        self._queued_content_preview = None
+        _invalidate_preview_requests(self)
         self._content_preview_path = None
         _signal_map = {
             '_content_preview_thread': ('result_ready',),
@@ -7550,6 +8818,7 @@ class MainWindow(QMainWindow):
                 paste_copy_action = menu.addAction('粘贴副本')
                 rename_action = menu.addAction('重命名')
                 save_version_action = menu.addAction('保存版本')
+                save_version_action.setEnabled(_is_usable_regular_file(file_path))
                 if os.path.isdir(file_path):
                     terminal_action = menu.addAction('在终端中打开')
                 menu.addSeparator()
@@ -7641,6 +8910,7 @@ class MainWindow(QMainWindow):
         # 目标目录：若 target_path 是目录则用它，否则用其所在目录
         target_dir = target_path if os.path.isdir(target_path) else os.path.dirname(target_path)
         snapshots = {}
+        cancel_info = {'message': ''}
 
         def work(is_canceled):
             created_now = []
@@ -7653,7 +8923,16 @@ class MainWindow(QMainWindow):
                     if dest:
                         snapshots[dest] = _undo_snapshot(dest)
                         created_now.append(dest)
-                except ArchiveExtractionCanceled:
+                        cleanup = getattr(self, '_paste_cleanup_result', None)
+                        if cleanup is not None and cleanup.leftover:
+                            errors_now.append(
+                                _cleanup_leftover_message(
+                                    '临时目录未能清理（副本已粘贴成功）', [cleanup]
+                                )
+                            )
+                        self._paste_cleanup_result = None
+                except ArchiveExtractionCanceled as error:
+                    cancel_info['message'] = str(error)
                     return created_now, errors_now, True
                 except Exception as error:
                     errors_now.append("%s: %s" % (os.path.basename(source), error))
@@ -7675,6 +8954,8 @@ class MainWindow(QMainWindow):
         if errors:
             QMessageBox.warning(self, "错误", "粘贴副本失败:\n" + "\n".join(errors))
         if canceled:
+            if cancel_info['message']:
+                QMessageBox.warning(self, '粘贴已取消', cancel_info['message'])
             self.statusBar().showMessage('已取消粘贴' if not created else '已取消粘贴，已完成的副本仍可撤回')
         elif len(created) == 1:
             self.statusBar().showMessage(f"已粘贴副本: {os.path.basename(created[0])}")
@@ -7683,6 +8964,9 @@ class MainWindow(QMainWindow):
 
     def _paste_single(self, source_path, target_dir, is_canceled=None):
         """复制单项；目录成功复制后才发布到最终路径。"""
+        self._paste_cleanup_leftover = None
+        self._paste_cleanup_replaced = False
+        self._paste_cleanup_result = None
         if is_canceled is None:
             is_canceled = lambda: False
         if _is_reparse_point(source_path):
@@ -7699,14 +8983,27 @@ class MainWindow(QMainWindow):
         suffix = re.search(r'_副本(\d+)$', name)
         counter = int(suffix[1]) + 1 if suffix else 1
         stem = name[:suffix.start()] if suffix else name
+        target_identity = _directory_identity(target_dir)
+        if target_identity is None or _reparse_point_state(target_dir) != 'no':
+            raise OSError('粘贴目标目录不存在或是链接/重解析点，已中止')
 
-        def commit_copy(staged=None):
+        def ensure_target():
+            if not _directory_target_ok(target_dir, target_identity):
+                raise OSError('粘贴目标目录已被替换或变为链接，已中止且未写入')
+
+        def commit_copy(staged=None, pre_commit_check=None):
             dest = os.path.join(target_dir, base_name)
             for retry in range(counter, counter + 100000):
                 if not os.path.lexists(dest):
+                    ensure_target()
+                    if pre_commit_check is not None:
+                        pre_commit_check()
                     try:
                         if staged is None:
-                            _copy_file_exclusive(source_path, dest, is_canceled)
+                            _copy_file_exclusive(
+                                source_path, dest, is_canceled,
+                                pre_commit_check=ensure_target,
+                            )
                         else:
                             os.rename(staged, dest)
                         return dest
@@ -7723,15 +9020,94 @@ class MainWindow(QMainWindow):
                 raise ArchiveExtractionCanceled()
             return [name for name in names if _is_reparse_point(os.path.join(folder, name))]
 
+        copied_identities = {}
+        staging = tempfile.mkdtemp(prefix='.seavo-copy-', dir=target_dir)
+        staging_identity = _directory_identity(staging)
+
         def copy_one(src, dst):
             _copy_file_exclusive(src, dst, is_canceled)
+            rel = os.path.relpath(dst, staged).replace('\\', '/')
+            copied_identities[rel] = _stable_file_identity(dst)
 
-        with tempfile.TemporaryDirectory(prefix='.seavo-copy-', dir=target_dir) as staging:
+        try:
+            ensure_target()
+            source_signature = _tree_signature(source_path)
             staged = os.path.join(staging, 'copy')
+            os.mkdir(staged)
+            staged_identity = _directory_identity(staged)
+            if (
+                staging_identity is None
+                or staged_identity is None
+                or _reparse_point_state(staged) != 'no'
+            ):
+                raise ArchiveSafetyError(
+                    '无法确认粘贴暂存目录身份，已中止且未写入',
+                    unsafe_cleanup=True,
+                )
             shutil.copytree(
                 source_path, staged, ignore=skip_reparse_points, copy_function=copy_one,
+                dirs_exist_ok=True,
             )
-            return commit_copy(staged)
+            if (
+                not _directory_target_ok(staging, staging_identity)
+                or not _directory_target_ok(staged, staged_identity)
+            ):
+                raise ArchiveSafetyError(
+                    '粘贴暂存目录在复制期间被替换或变为链接，已中止且未写入',
+                    unsafe_cleanup=True,
+                )
+            if _tree_signature(staged) != source_signature:
+                raise ArchiveSafetyError(
+                    '粘贴暂存内容与源不一致，已中止且未写入',
+                    unsafe_cleanup=True,
+                )
+            staged_snapshot = _collect_tree_snapshot(staged)
+            for rel, identity in copied_identities.items():
+                if staged_snapshot.get(rel) != identity:
+                    raise ArchiveSafetyError(
+                        '粘贴暂存文件在提交前发生变化，已中止且未写入',
+                        unsafe_cleanup=True,
+                    )
+
+            def verify_staged():
+                ensure_target()
+                if (
+                    not _directory_target_ok(staging, staging_identity)
+                    or not _directory_target_ok(staged, staged_identity)
+                ):
+                    raise ArchiveSafetyError(
+                        '粘贴暂存目录在提交前被替换或变为链接，已中止且未写入',
+                        unsafe_cleanup=True,
+                    )
+                _verify_tree_snapshot(staged, staged_snapshot)
+
+            ensure_target()
+            committed = commit_copy(staged, pre_commit_check=verify_staged)
+        except BaseException as error:
+            unsafe_cleanup = bool(getattr(error, 'unsafe_cleanup', False))
+            if unsafe_cleanup:
+                exists = os.path.lexists(staging)
+                cleanup = _CleanupResult(staging if exists else None, exists)
+            else:
+                cleanup = _cleanup_owned_tree(staging, staging_identity)
+            if cleanup.leftover:
+                message = _cleanup_leftover_message(str(error), [cleanup])
+                if isinstance(error, ArchiveExtractionCanceled):
+                    raise ArchiveExtractionCanceled(message) from error
+                if isinstance(error, OSError):
+                    raise OSError(message) from error
+                if isinstance(error, ArchiveSafetyError):
+                    raise ArchiveSafetyError(
+                        message, unsafe_cleanup=unsafe_cleanup
+                    ) from error
+                raise
+            raise
+        cleanup = _cleanup_owned_tree(staging, staging_identity)
+        # 已提交的结果保持成功；残留路径交由调用方提示
+        self._paste_cleanup_result = cleanup
+        self._paste_cleanup_leftover = cleanup.leftover
+        self._paste_cleanup_replaced = cleanup.replaced
+        return committed
 
 
     def save_file_version(self, file_path):
@@ -7747,6 +9123,7 @@ class MainWindow(QMainWindow):
         """
         try:
             if not os.path.isfile(file_path):
+                self.statusBar().showMessage('只能对单个可用文件保存版本')
                 return
             dir_name = os.path.dirname(file_path)
             base_name = os.path.splitext(os.path.basename(file_path))[0]
@@ -7831,7 +9208,8 @@ class MainWindow(QMainWindow):
             if callable(push_undo):
                 push_undo(_make_undo_rename(new_path, file_path, '重命名'))
         except Exception as e:
-            QMessageBox.warning(self, "错误", f"重命名失败: {str(e)}")
+            detail = _format_file_operation_error(e) if isinstance(e, OSError) else str(e)
+            QMessageBox.warning(self, "错误", f"重命名失败: {detail}")
     
     def _build_zip_file(self, target_dir, base_name, sources, base_dir, is_canceled):
         import zipfile
@@ -7846,7 +9224,7 @@ class MainWindow(QMainWindow):
                 continue
             try:
                 with archive as zf:
-                    seen_arcnames = set()
+                    seen_arcnames = {}
                     excluded_paths = {_path_identity(zip_path)}
                     for source_path in sources:
                         self._write_path_to_zip(
@@ -7897,7 +9275,8 @@ class MainWindow(QMainWindow):
                 ),
             )
         except Exception as error:
-            QMessageBox.warning(self, "错误", "创建压缩包失败: %s" % error)
+            detail = _format_file_operation_error(error) if isinstance(error, OSError) else str(error)
+            QMessageBox.warning(self, "错误", "创建压缩包失败: %s" % detail)
             return
         MainWindow._finish_zip(self, result)
 
@@ -7923,7 +9302,8 @@ class MainWindow(QMainWindow):
                 ),
             )
         except Exception as error:
-            QMessageBox.warning(self, "错误", "创建压缩包失败: %s" % error)
+            detail = _format_file_operation_error(error) if isinstance(error, OSError) else str(error)
+            QMessageBox.warning(self, "错误", "创建压缩包失败: %s" % detail)
             return
         MainWindow._finish_zip(self, result)
 
@@ -8009,7 +9389,7 @@ class MainWindow(QMainWindow):
         progress.setAutoReset(False)
 
         thread = ArchiveExtractThread(archive_path, sevenzip, self)
-        result = {'state': None, 'value': None}
+        result = {'state': None, 'value': None, 'warning': None}
         self._extract_jobs[thread] = progress
 
         def mark_completed(destination):
@@ -8020,8 +9400,12 @@ class MainWindow(QMainWindow):
             result['state'] = 'failed'
             result['value'] = message
 
-        def mark_canceled():
+        def mark_canceled(message):
             result['state'] = 'canceled'
+            result['value'] = message
+
+        def mark_cleanup_warning(message):
+            result['warning'] = message
 
         def cancel_extract():
             thread.cancel()
@@ -8036,10 +9420,15 @@ class MainWindow(QMainWindow):
             if state == 'completed':
                 destination = result['value']
                 self.statusBar().showMessage(f'已安全解压到: {destination}')
+                if result['warning']:
+                    QMessageBox.warning(self, '临时文件未清理', str(result['warning']))
             elif state == 'failed':
                 QMessageBox.warning(self, '解压失败', str(result['value']))
             elif state == 'canceled':
-                self.statusBar().showMessage('已取消解压，临时文件已清理')
+                if result['value']:
+                    QMessageBox.warning(self, '解压已取消', str(result['value']))
+                else:
+                    self.statusBar().showMessage('已取消解压，临时文件已清理')
             else:
                 QMessageBox.warning(self, '解压失败', '解压线程异常结束')
             thread.deleteLater()
@@ -8051,6 +9440,7 @@ class MainWindow(QMainWindow):
         thread.extract_completed.connect(mark_completed)
         thread.extract_failed.connect(mark_failed)
         thread.extract_canceled.connect(mark_canceled)
+        thread.cleanup_warning.connect(mark_cleanup_warning)
         thread.finished.connect(finish_job)
         progress.canceled.connect(cancel_extract)
         thread.start()
@@ -8138,10 +9528,22 @@ class MainWindow(QMainWindow):
                 if parent_name == 'old' or (os.path.isdir(file_path) and item_name == 'old'):
                     skipped.append(file_path)
                     continue
+                parent_identity = _directory_identity(parent_dir)
+                if parent_identity is None or _reparse_point_state(parent_dir) != 'no':
+                    raise OSError(f'父目录不存在或是链接/重解析点：{parent_dir}')
                 target_dir = os.path.join(parent_dir, 'old')
-                os.makedirs(target_dir, exist_ok=True)
-                if _is_reparse_point(target_dir):
+                if os.path.lexists(target_dir) and _is_reparse_point(target_dir):
                     raise OSError(f'归档目录是链接或重解析点：{target_dir}')
+                os.makedirs(target_dir, exist_ok=True)
+                if (
+                    not _directory_target_ok(parent_dir, parent_identity)
+                    or _reparse_point_state(target_dir) != 'no'
+                ):
+                    raise OSError(f'归档目录是链接或重解析点：{target_dir}')
+                target_identity = _directory_identity(target_dir)
+                if target_identity is None:
+                    raise OSError(f'无法确认归档目标目录：{target_dir}')
+                source_identity = _object_identity(file_path)
                 source_name = os.path.basename(file_path)
                 is_directory = os.path.isdir(file_path)
                 if is_directory:
@@ -8156,6 +9558,13 @@ class MainWindow(QMainWindow):
                         candidate = os.path.join(target_dir, f'{base}_{index}{ext}')
                     if os.path.lexists(candidate):
                         continue
+                    if (
+                        source_identity is None
+                        or not _identity_matches(file_path, source_identity)
+                        or not _directory_target_ok(parent_dir, parent_identity)
+                        or not _directory_target_ok(target_dir, target_identity)
+                    ):
+                        raise OSError('归档源或目标目录已被替换或变为链接，已中止')
                     try:
                         os.rename(file_path, candidate)
                         moved_identities[candidate] = _object_identity(candidate)
@@ -8178,7 +9587,8 @@ class MainWindow(QMainWindow):
                     f'{len(skipped)} 个项目已在 old/ 目录中，已跳过。',
                 )
         except Exception as e:
-            message = f'已归档 {len(moved_pairs)} 项，其余未归档：{e}'
+            detail = _format_file_operation_error(e) if isinstance(e, OSError) else str(e)
+            message = f'已归档 {len(moved_pairs)} 项，其余未归档：{detail}'
             QMessageBox.warning(self, '归档未完成', message)
         finally:
             push_undo = getattr(self, '_push_undo', None)
@@ -8207,11 +9617,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "错误", f"无法打开：{os.path.basename(path)}\n{str(e)}")
 
     def _open_url(self, url):
-        """用默认浏览器打开网址。"""
+        """用默认浏览器打开发布页地址；非法地址回退到内置发布页。"""
+        target = _normalize_release_url(url)
         try:
-            os.startfile(url)
+            os.startfile(target)
         except Exception as e:
-            QMessageBox.warning(self, "错误", f"无法打开网页：\n{url}\n\n{str(e)}")
+            QMessageBox.warning(self, "错误", f"无法打开网页：\n{target}\n\n{str(e)}")
 
     def _terminal_launch_candidates(self, folder_path):
         """生成安全的终端候选；路径只作为 cwd 或独立 argv，不拼入命令文本。"""
@@ -8477,13 +9888,12 @@ class MainWindow(QMainWindow):
             self.preview_tab.show()
             self.image_scroll_area.hide()
             self.preview_tab.setPlainText('正在生成视频缩略图...')
-            old = getattr(self, '_video_thumb_thread', None)
-            if old is not None:
-                self._safe_stop_thread(old, wait=False)
-            thread = VideoFrameThread(file_path, 96, self)
-            self._video_thumb_thread = thread
-            thread.frames_ready.connect(self._on_video_frames_ready)
-            thread.start()
+            generation = _invalidate_preview_requests(self)
+            _enqueue_preview_request(
+                self,
+                generation,
+                {'type': 'video', 'path': file_path, 'generation': generation},
+            )
         except Exception as e:
             self.preview_tab.show()
             self.image_scroll_area.hide()
@@ -8493,6 +9903,8 @@ class MainWindow(QMainWindow):
         """视频缩略图后台生成完成：拼接显示。过期结果（已切换文件）直接丢弃。"""
         thread = self.sender()
         if thread is not self._video_thumb_thread or video_path != self.current_video_path:
+            return
+        if getattr(thread, '_preview_generation', None) != getattr(self, '_preview_generation', 0):
             return
         self._video_thumb_thread = None
         self._safe_stop_thread(thread, wait=False)
@@ -8540,14 +9952,24 @@ class MainWindow(QMainWindow):
                 self.preview_tab.setPlainText('未找到 7-Zip')
                 return
         self.preview_tab.setPlainText('正在读取压缩包...')
-        thread = ArchivePreviewThread(file_path, sevenzip, self)
-        self._archive_preview_thread = thread
-        thread.preview_ready.connect(self._on_archive_preview_ready)
-        thread.start()
+        generation = _invalidate_preview_requests(self)
+        _enqueue_preview_request(
+            self,
+            generation,
+            {
+                'type': 'archive',
+                'path': file_path,
+                'sevenzip': sevenzip,
+                'generation': generation,
+            },
+        )
 
     def _on_archive_preview_ready(self, text):
         thread = self.sender()
-        if thread is self._archive_preview_thread:
+        if (
+            thread is self._archive_preview_thread
+            and getattr(thread, '_preview_generation', None) == getattr(self, '_preview_generation', 0)
+        ):
             self._archive_preview_thread = None
             self._safe_stop_thread(thread, wait=False)
             self.preview_tab.setPlainText(text)
@@ -8601,6 +10023,7 @@ class MainWindow(QMainWindow):
         if os.path.basename(file_path) in TEXT_DOTFILES:
             key, type_name = 'text', '文本'
         if key and not getattr(self, f'preview_{key}_enabled', True):
+            _invalidate_preview_requests(self)
             self._show_preview_button(file_path, type_name)
             return
         self._do_preview(file_path)
@@ -8626,12 +10049,7 @@ class MainWindow(QMainWindow):
 
     def _reset_preview(self):
         """恢复预览区域到文本视图并清空，隐藏按钮与图片区域。"""
-        self._cancel_pending_preview()
-        for attr in ('_video_thumb_thread', '_archive_preview_thread', '_content_preview_thread'):
-            thread = getattr(self, attr, None)
-            if thread is not None:
-                setattr(self, attr, None)
-                self._safe_stop_thread(thread, wait=False)
+        _invalidate_preview_requests(self)
         self._manual_preview_path = None
         self._queued_content_preview = None
         self._content_preview_path = None
@@ -8645,6 +10063,7 @@ class MainWindow(QMainWindow):
 
     def _do_preview(self, file_path):
         try:
+            _invalidate_preview_requests(self)
             self._manual_preview_path = None
             ext = os.path.splitext(file_path)[1].lower()
             text_exts = TEXT_EXTS
@@ -8690,31 +10109,69 @@ class MainWindow(QMainWindow):
 
     def _resume_content_preview(self):
         queued = getattr(self, '_queued_content_preview', None)
-        if queued and queued[0] == self._content_preview_path:
-            self._start_content_preview(*queued)
+        if not queued:
+            return
+        try:
+            generation, request = queued
+        except (TypeError, ValueError):
+            self._queued_content_preview = None
+            return
+        if generation != getattr(self, '_preview_generation', 0):
+            self._queued_content_preview = None
+            return
+        if len(_running_preview_threads(self)) >= PREVIEW_MAX_ACTIVE_TASKS:
+            return
+        self._queued_content_preview = None
+        self._start_preview_now(request)
 
     def _start_content_preview(self, file_path, kind, reader):
-        old = getattr(self, '_content_preview_thread', None)
-        if old is not None:
-            self._content_preview_thread = None
-            self._safe_stop_thread(old, wait=False)
         self._queued_content_preview = None
         self._content_preview_path = file_path
         self.preview_button.hide()
         self.image_scroll_area.hide()
         self.preview_tab.show()
         self.preview_tab.setPlainText('正在读取...')
-        if sum(isinstance(worker, PreviewReadThread) for worker in self._zombie_threads) >= 2:
-            self._queued_content_preview = (file_path, kind, reader)
+        generation = _invalidate_preview_requests(self)
+        _enqueue_preview_request(
+            self,
+            generation,
+            {
+                'type': 'content',
+                'path': file_path,
+                'kind': kind,
+                'reader': reader,
+                'generation': generation,
+            },
+        )
+
+    def _start_preview_now(self, request):
+        """按请求类型创建并启动一个预览线程（调用方已确认有空闲槽位）。"""
+        kind = request.get('type')
+        generation = request.get('generation')
+        if kind == 'content':
+            thread = PreviewReadThread(
+                request['path'], request['kind'], request['reader'], self
+            )
+            self._content_preview_thread = thread
+            thread.result_ready.connect(self._on_content_preview_ready)
+        elif kind == 'archive':
+            thread = ArchivePreviewThread(request['path'], request.get('sevenzip'), self)
+            self._archive_preview_thread = thread
+            thread.preview_ready.connect(self._on_archive_preview_ready)
+        elif kind == 'video':
+            thread = VideoFrameThread(request['path'], 96, self)
+            self._video_thumb_thread = thread
+            thread.frames_ready.connect(self._on_video_frames_ready)
+        else:
             return
-        thread = PreviewReadThread(file_path, kind, reader, self)
-        self._content_preview_thread = thread
-        thread.result_ready.connect(self._on_content_preview_ready)
+        thread._preview_generation = generation
         thread.start()
 
     def _on_content_preview_ready(self, path, kind, payload):
         thread = self.sender()
         if thread is not getattr(self, '_content_preview_thread', None):
+            return
+        if getattr(thread, '_preview_generation', None) != getattr(self, '_preview_generation', 0):
             return
         if path != getattr(self, '_content_preview_path', None):
             return
@@ -8860,6 +10317,7 @@ class MainWindow(QMainWindow):
         return '\n'.join(lines)
 
     def _ask_open_release_page(self, title, message, release_url):
+        release_url = _normalize_release_url(release_url)
         box = QMessageBox(self)
         box.setWindowTitle(title)
         box.setIcon(QMessageBox.Question)
@@ -9110,7 +10568,7 @@ class MainWindow(QMainWindow):
             release_data = payload
             tag_name = release_data.get('tag_name') or release_data.get('name') or ''
             latest_version = str(tag_name).lstrip('vV')
-            release_url = release_data.get('html_url') or GITHUB_RELEASES_URL
+            release_url = _normalize_release_url(release_data.get('html_url') or GITHUB_RELEASES_URL)
             asset = self._pick_release_exe_asset(release_data)
             if not tag_name:
                 QMessageBox.warning(self, '检查更新', f'未能获取最新版本号。\n\n发布页：{release_url}')
@@ -9224,6 +10682,7 @@ class MainWindow(QMainWindow):
             '<h3>SeavoExplorer - 主板项目文件浏览器</h3>'
             f'<p>版本 {APP_VERSION}</p>'
             '<p>0.7.2 切换项目或搜索时清空旧选择。复制、保存版本和压缩会复核源文件内容。撤回前检查文件是否被修改，多窗口编辑注释时会检测冲突。文本和常用文档在后台预览。</p>'
+            '<p>0.7.3 加强自定义正则的嵌套重复校验、ZIP/Office/PDF 预览预算、预览并发调度与残留清理，补齐 Windows 设备名、归档成员冲突、外部配置改动、下载临时文件所有权和目标目录身份复核；归档工作副本使用只读共享保护，目录粘贴先建 copy 并绑定身份，保存版本仅在单个可用文件时启用，多选 Ctrl+V 粘贴到当前项目根目录。</p>'
             '<p>0.7.1 修复同名文件误撤回、目录副本残留、部分归档无法撤回和快捷访问保存误报。压缩包在后台预览，项目扫描完成后再定位，下载断点失效时会重新下载。</p>'
             '<p>0.7.0 修正默认「下载」快捷访问（不再指向用户主目录）、未启用时禁止解压 .rar/.7z、拒绝会逃出版本目录的自定义文件夹名，并按 Windows SDK 修正系统代理解析结构体；启动时会应用已保存的「显示隐藏文件」。0.6.10 修复双击快捷访问按钮反复打开资源管理器并卡死、不预览按钮慢速双击打开两次、双击后单击偶发失效，以及标签和占用分析入口双击重复触发；文档补充默认快捷访问说明。0.6.9 在「文件」和「设置」之间增加「编辑」菜单，文件树右键操作和撤回都放在这里；复制完整路径、复制相对路径只保留在编辑菜单。有快捷键的项只在名称后面显示按键。0.6.8 修复撤回未完成时可重试；'
             '并保留此前的占用分析、资源管理器选中、PAC/系统代理支持、无覆盖写入、ZIP 去重、更新回滚和正则风险检测。</p>'
@@ -9334,9 +10793,9 @@ class MainWindow(QMainWindow):
 <p>选中<b>单个</b>文件/文件夹时：</p>
 <ul>
 <li><b>复制</b>：复制到剪贴板，既可在资源管理器中粘贴，也可用程序内"粘贴副本"</li>
-<li><b>粘贴副本</b>：把程序内或资源管理器剪贴板中的本地文件/文件夹复制到当前位置，自动处理重名（追加 <code>_副本N</code>）。目录先复制到临时目录，跳过内部的链接和重解析点，完成后才提交</li>
+<li><b>粘贴副本</b>：把程序内或资源管理器剪贴板中的本地文件/文件夹复制到当前位置，自动处理重名（追加 <code>_副本N</code>）。目录先复制到临时目录，跳过内部的链接和重解析点，完成后才提交。选中的是文件时粘到其所在目录；多选时右键不提供粘贴副本，请用 Ctrl+V 或编辑菜单，粘到当前项目根目录</li>
 <li><b>重命名</b>：重命名文件或文件夹（也可按 <b>F2</b>）</li>
-<li><b>保存版本</b>：为文件生成日期版本副本（如 <code>S1200-10_20260708.dsn</code>），当天多次保存按当前最大后缀继续递增（a/b/c...，字母用完后自动续接 aa/ab/...），不会回填缺失的旧后缀，也不会覆盖已有版本</li>
+<li><b>保存版本</b>：仅为单个可用普通文件启用；为文件生成日期版本副本（如 <code>S1200-10_20260708.dsn</code>），当天多次保存按当前最大后缀继续递增（a/b/c...，字母用完后自动续接 aa/ab/...），不会回填缺失的旧后缀，也不会覆盖已有版本。文件夹、多选、无选择或搜索隐藏文件树时菜单项禁用，直接调用会提示先选择单个可用文件</li>
 <li><b>选择操作目标</b>：切换项目或快捷访问目录后，旧选择会清空。搜索时文件树隐藏，请双击结果定位后再操作。删除前请核对确认框中的完整路径。</li>
 <li><b>校验副本</b>：粘贴、保存版本和压缩会再次读取源文件并核对 SHA-256，网络盘可能需要更长时间。若提示源文件变化，请先在原软件中保存，等写入结束后重试。</li>
 <li><b>归档到old文件夹</b>：将文件移入同目录下的 <code>old/</code> 文件夹（自动创建），支持多选</li>
@@ -9349,7 +10808,7 @@ class MainWindow(QMainWindow):
 <li><b>在资源管理器中显示</b>：打开资源管理器并选中该文件/文件夹（不是只打开所在目录）</li>
 <li><b>复制完整路径 / 复制相对路径</b>：只在菜单 <b>编辑</b> 中，右键菜单不再显示。复制为纯文本，便于粘贴到聊天或文档；不会改写“粘贴副本”用的文件剪贴板。多选时以换行拼接</li>
 </ul>
-<p>选中<b>多个</b>项目时，右键菜单仅保留可批量执行的项：<b>复制</b>、<b>在资源管理器中显示</b>、<b>添加到zip压缩包</b>、<b>归档到old文件夹</b>、<b>移入回收站</b>。编辑菜单中的复制完整路径、复制相对路径同样支持多选，以换行拼接；在资源管理器中显示时定位第一项。</p>
+<p>选中<b>多个</b>项目时，右键菜单仅保留可批量执行的项：<b>复制</b>、<b>在资源管理器中显示</b>、<b>添加到zip压缩包</b>、<b>归档到old文件夹</b>、<b>移入回收站</b>；多选时右键<b>不显示粘贴副本</b>，请用 Ctrl+V 或编辑菜单。编辑菜单中的复制完整路径、复制相对路径同样支持多选，以换行拼接；在资源管理器中显示时定位第一项。</p>
 <p>在<b>空白处</b>右键：仅显示<b>粘贴副本</b>，粘贴到当前项目文件夹。</p>
 
 <p><b>4. 复制与粘贴的目标规则</b></p>
@@ -9374,7 +10833,7 @@ class MainWindow(QMainWindow):
 </table>
 <p style="color: #7f8c8d;">工程文件（.opj .dsn .sch .brd .dbk .dsnlck）不能预览，只显示提示。请用对应 EDA 软件打开。</p>
 <p><b>预览开关（降低卡顿）：</b>菜单 <b>设置 → 预览设置</b> 可按类型分别开关自动预览（文本/PDF/图片/视频/压缩包/表格/文档）。关闭某类后，点击该类文件不会立即读取，预览区改为显示一个 <b>显示预览</b> 按钮，需手动点击才加载——适合大文件或慢速磁盘。各类开关会被记住。</p>
-<p>压缩包在后台读取，预览最多列出 5000 项，树文本约 200 万字符后截断；Excel 预览最多显示 20 个工作表、每表 10 行和前 64 列。</p>
+<p>压缩包在后台读取，预览最多列出 5000 项，树文本约 200 万字符后截断；ZIP 中央目录超过 32 MiB 或条目超过 100000 条时在解析前跳过预览并提示原因。Excel/Word/PDF 预览先检查文件大小与展开量，再限制工作表、行、列、段落和总字符；超过上限时请用原应用打开。</p>
 
 <h3 style="color: #2980b9;">六、压缩包操作</h3>
 <p><b>1. 智能解压</b></p>

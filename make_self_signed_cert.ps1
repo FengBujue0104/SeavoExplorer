@@ -2,6 +2,7 @@ param(
     [string]$Subject = "CN=SeavoExplorer Development",
     [string]$OutputDir = ".signing",
     [string]$PfxPassword = "",
+    [switch]$PromptPfxPassword,
     [switch]$TrustLocal
 )
 
@@ -14,11 +15,27 @@ New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
 $cerPath = Join-Path $OutputDir "SeavoExplorer-dev.cer"
 $pfxPath = Join-Path $OutputDir "SeavoExplorer-dev.pfx"
+$createPfx = [bool]($PfxPassword -or $PromptPfxPassword)
 if (Test-Path -LiteralPath $cerPath) {
     throw "证书文件已存在，拒绝覆盖: $cerPath"
 }
-if ($PfxPassword -and (Test-Path -LiteralPath $pfxPath)) {
+if ($createPfx -and (Test-Path -LiteralPath $pfxPath)) {
     throw "PFX 文件已存在，拒绝覆盖: $pfxPath"
+}
+
+if ($PfxPassword -and $PromptPfxPassword) {
+    throw "不能同时指定 -PfxPassword 和 -PromptPfxPassword"
+}
+$secure = $null
+if ($PromptPfxPassword) {
+    # 先收集密码再创建证书；交互输入不会进入 PowerShell 命令历史
+    $secure = Read-Host -AsSecureString "输入 PFX 密码（不显示）"
+    if (-not $secure) {
+        throw "未输入 PFX 密码，未创建证书"
+    }
+}
+elseif ($PfxPassword) {
+    $secure = ConvertTo-SecureString -String $PfxPassword -AsPlainText -Force
 }
 
 $cert = New-SelfSignedCertificate `
@@ -31,8 +48,7 @@ $cert = New-SelfSignedCertificate `
 
 Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
 
-if ($PfxPassword) {
-    $secure = ConvertTo-SecureString -String $PfxPassword -AsPlainText -Force
+if ($secure) {
     Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $secure | Out-Null
 }
 
@@ -44,7 +60,7 @@ if ($TrustLocal) {
 Write-Host "Subject: $($cert.Subject)"
 Write-Host "Thumbprint: $($cert.Thumbprint)"
 Write-Host "Certificate: $cerPath"
-if ($PfxPassword) {
+if ($createPfx) {
     Write-Host "PFX: $pfxPath"
 }
 Write-Host ""

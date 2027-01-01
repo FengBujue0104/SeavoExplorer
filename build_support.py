@@ -399,9 +399,21 @@ def _display_command(command):
         return ' '.join(str(part) for part in command)
 
 
+def _strip_signing_environment(env):
+    """移除签名凭据与策略变量，避免泄露给非签名子进程。"""
+    cleaned = dict(env)
+    for name in list(cleaned):
+        if name.startswith('SEAVO_SIGN') or name == 'SEAVO_REQUIRE_SIGNING':
+            cleaned.pop(name, None)
+    return cleaned
+
+
 def run_command(command, *, capture=False, check=True, env=None, cwd=ROOT_DIR, display_command=None, timeout=None):
     shown_command = display_command if display_command is not None else _display_command(command)
     print('>', shown_command, flush=True)
+    if env is None:
+        # 默认不把签名凭据（PFX 路径/密码等）传给 git、gh、测试、PyInstaller 等子进程。
+        env = _strip_signing_environment(os.environ)
     try:
         result = subprocess.run(
             command,
@@ -622,7 +634,7 @@ def configure_spec_environment():
     ]
 
 
-def build_subprocess_environment(build_mode=None):
+def build_subprocess_environment(build_mode=None, preserve_signing=False):
     env = os.environ.copy()
     if sys.platform == 'win32':
         env['PATH'] = sanitized_windows_path()
@@ -632,6 +644,8 @@ def build_subprocess_environment(build_mode=None):
         env.pop(name, None)
     if build_mode is not None:
         env['SEAVO_BUILD_MODE'] = build_mode
+    if not preserve_signing:
+        env = _strip_signing_environment(env)
     return env
 
 

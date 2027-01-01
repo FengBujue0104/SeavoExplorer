@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -272,6 +273,107 @@ class PersistenceSafetyTests(unittest.TestCase):
             self.assertTrue(first.safe_write_json(path, {'wizard_shown': True}))
             self.assertFalse(second.safe_write_json(path, {}))
             self.assertTrue(self._instance(root).wizard_shown)
+
+    def test_settings_external_change_between_write_and_replace_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            window = self._instance(root)
+            path = window.CONFIG_FILE
+            original_fsync = os.fsync
+
+            def inject_external(fd):
+                original_fsync(fd)
+                with open(path, 'w', encoding='utf-8') as stream:
+                    json.dump({'external': True}, stream)
+
+            with mock.patch.object(main.os, 'fsync', side_effect=inject_external):
+                self.assertFalse(window.safe_write_json(path, {'wizard_shown': True}))
+            with open(path, encoding='utf-8') as stream:
+                self.assertEqual(json.load(stream), {'external': True})
+            self.assertIn('未覆盖', window._save_error)
+            self.assertEqual(
+                [name for name in os.listdir(root) if name.startswith('.seavo-json-')],
+                [],
+            )
+
+    def test_settings_external_delete_between_write_and_replace_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            window = self._instance(root)
+            path = window.CONFIG_FILE
+            with open(path, 'w', encoding='utf-8') as stream:
+                json.dump({'project_paths': []}, stream)
+            window = self._instance(root)
+            original_fsync = os.fsync
+
+            def delete_external(fd):
+                original_fsync(fd)
+                os.remove(path)
+
+            with mock.patch.object(main.os, 'fsync', side_effect=delete_external):
+                self.assertFalse(window.safe_write_json(path, {'wizard_shown': True}))
+            self.assertFalse(os.path.exists(path))
+            self.assertIn('未覆盖', window._save_error)
+
+    def test_comments_external_new_key_is_merged_before_replace(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(main.QMessageBox, 'warning'):
+            window = self._instance(root)
+            board = os.path.join(root, 'S100')
+            card = os.path.join(root, 'M200')
+            original_fsync = os.fsync
+
+            def inject_external(fd):
+                original_fsync(fd)
+                with open(window.COMMENTS_FILE, 'w', encoding='utf-8') as stream:
+                    json.dump({card: 'external'}, stream, ensure_ascii=False)
+
+            with mock.patch.object(main.os, 'fsync', side_effect=inject_external):
+                self.assertTrue(
+                    window.safe_write_json(window.COMMENTS_FILE, {board: 'local'})
+                )
+            with open(window.COMMENTS_FILE, encoding='utf-8') as stream:
+                saved = json.load(stream)
+            self.assertEqual(saved.get(card), 'external')
+            self.assertEqual(saved.get(board), 'local')
+
+    def test_comments_external_same_key_conflict_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(main.QMessageBox, 'warning'):
+            window = self._instance(root)
+            board = os.path.join(root, 'S100')
+            original_fsync = os.fsync
+
+            def inject_external(fd):
+                original_fsync(fd)
+                with open(window.COMMENTS_FILE, 'w', encoding='utf-8') as stream:
+                    json.dump({board: 'external'}, stream, ensure_ascii=False)
+
+            with mock.patch.object(main.os, 'fsync', side_effect=inject_external):
+                self.assertFalse(
+                    window.safe_write_json(window.COMMENTS_FILE, {board: 'local'})
+                )
+            with open(window.COMMENTS_FILE, encoding='utf-8') as stream:
+                self.assertEqual(json.load(stream), {board: 'external'})
+            self.assertEqual(
+                [name for name in os.listdir(root) if name.startswith('.seavo-json-')],
+                [],
+            )
+
+    def test_comments_external_delete_is_not_recreated(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(main.QMessageBox, 'warning'):
+            board = os.path.join(root, 'S100')
+            window = self._instance(root)
+            window.comments = {board: 'saved'}
+            self.assertTrue(window.save_comments())
+            original_fsync = os.fsync
+
+            def delete_external(fd):
+                original_fsync(fd)
+                os.remove(window.COMMENTS_FILE)
+
+            with mock.patch.object(main.os, 'fsync', side_effect=delete_external):
+                self.assertFalse(
+                    window.safe_write_json(window.COMMENTS_FILE, {board: 'new'})
+                )
+            self.assertFalse(os.path.exists(window.COMMENTS_FILE))
+            self.assertIn('未覆盖', window._save_error)
 
     def test_wrong_json_shape_is_backed_up_before_recovery(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1258,6 +1360,212 @@ class PreviewButtonFlowTests(unittest.TestCase):
             self.app.processEvents()
             window.deleteLater()
 
+    def test_rapid_switches_keep_at_most_two_running_and_one_waiting(self):
+        class Window(main.MainWindow):
+            def __init__(self):
+                main.QMainWindow.__init__(self)
+                self._zombie_threads = []
+                self.preview_tab = mock.Mock()
+                self.preview_button = mock.Mock()
+                self.image_scroll_area = mock.Mock()
+
+        window = Window()
+        gate = threading.Event()
+        started = []
+        called = []
+
+        def blocking_reader(name):
+            def reader():
+                called.append(name)
+                started.append(name)
+                gate.wait(5)
+                return name
+            return reader
+
+        def latest_reader(name):
+            def reader():
+                called.append(name)
+                return 'content-' + name
+            return reader
+
+        try:
+            for index in range(50):
+                name = 'file%02d' % index
+                reader = blocking_reader(name) if index < 2 else latest_reader(name)
+                window._start_content_preview(name, 'text', reader)
+                self.assertLessEqual(len(main._running_preview_threads(window)), 2)
+            deadline = time.monotonic() + 2
+            while len(started) < 2 and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.005)
+            self.assertEqual(set(called), {'file00', 'file01'})
+            generation, request = window._queued_content_preview
+            self.assertEqual(request['path'], 'file49')
+            self.assertEqual(len(main._running_preview_threads(window)), 2)
+            gate.set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                if window.preview_tab.setPlainText.call_args == mock.call('content-file49'):
+                    break
+                time.sleep(0.005)
+            self.assertEqual(called, ['file00', 'file01', 'file49'])
+            window.preview_tab.setPlainText.assert_called_with('content-file49')
+        finally:
+            gate.set()
+            for worker in window.findChildren(main.PreviewReadThread):
+                worker.wait(5000)
+            self.app.processEvents()
+            window.deleteLater()
+
+    def test_same_path_result_from_old_generation_is_rejected(self):
+        class Window(main.MainWindow):
+            def __init__(self):
+                main.QMainWindow.__init__(self)
+                self._zombie_threads = []
+                self.preview_tab = mock.Mock()
+                self.preview_button = mock.Mock()
+                self.image_scroll_area = mock.Mock()
+
+        window = Window()
+        gate = threading.Event()
+        started = threading.Event()
+
+        def old_reader():
+            started.set()
+            gate.wait(5)
+            return 'old-A'
+
+        def wait_for(text):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                if window.preview_tab.setPlainText.call_args == mock.call(text):
+                    return True
+                time.sleep(0.005)
+            return False
+
+        try:
+            window._start_content_preview('A.txt', 'text', old_reader)
+            self.assertTrue(started.wait(2))
+            window._start_content_preview('B.txt', 'text', lambda: 'B')
+            self.assertTrue(wait_for('B'))
+            window._start_content_preview('A.txt', 'text', lambda: 'new-A')
+            self.assertTrue(wait_for('new-A'))
+            gate.set()
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.005)
+            self.assertEqual(
+                window.preview_tab.setPlainText.call_args, mock.call('new-A')
+            )
+        finally:
+            gate.set()
+            for worker in window.findChildren(main.PreviewReadThread):
+                worker.wait(5000)
+            self.app.processEvents()
+            window.deleteLater()
+
+    def test_archive_and_video_previews_count_toward_global_limit(self):
+        class Window(main.MainWindow):
+            def __init__(self):
+                main.QMainWindow.__init__(self)
+                self._zombie_threads = []
+                self.preview_tab = mock.Mock()
+                self.preview_button = mock.Mock()
+                self.image_scroll_area = mock.Mock()
+
+        for attr_name, preview_call in (
+            (
+                'ArchivePreviewThread',
+                lambda window: window._preview_archive('blocked.zip', '.zip'),
+            ),
+            (
+                'VideoFrameThread',
+                lambda window: window._preview_video('blocked.mp4'),
+            ),
+        ):
+            window = Window()
+            gate = threading.Event()
+            content_started = threading.Event()
+            other_started = threading.Event()
+            base_class = getattr(main, attr_name)
+
+            class BlockingThread(base_class):
+                def run(self):
+                    other_started.set()
+                    gate.wait(5)
+
+            try:
+                window._start_content_preview(
+                    'a.txt', 'text',
+                    lambda: (content_started.set(), gate.wait(5), 'a')[2],
+                )
+                self.assertTrue(content_started.wait(2))
+                with mock.patch.object(main, attr_name, BlockingThread):
+                    preview_call(window)
+                self.assertTrue(other_started.wait(2))
+                running = main._running_preview_threads(window)
+                self.assertEqual(len(running), 2, attr_name)
+                skipped = mock.Mock(return_value='skipped')
+                window._start_content_preview('c.txt', 'text', skipped)
+                self.assertIsNotNone(window._queued_content_preview, attr_name)
+                skipped.assert_not_called()
+            finally:
+                gate.set()
+                for worker in window.findChildren(main.QThread):
+                    worker.wait(5000)
+                self.app.processEvents()
+                window.deleteLater()
+
+    def test_disabling_preview_invalidates_running_worker(self):
+        class Window(main.MainWindow):
+            def __init__(self):
+                main.QMainWindow.__init__(self)
+                self._zombie_threads = []
+                self.preview_tab = mock.Mock()
+                self.preview_button = mock.Mock()
+                self.image_scroll_area = mock.Mock()
+
+        window = Window()
+        gate = threading.Event()
+        started = threading.Event()
+
+        def slow_reader():
+            started.set()
+            gate.wait(5)
+            return 'obsolete'
+
+        try:
+            window._start_content_preview('a.txt', 'text', slow_reader)
+            self.assertTrue(started.wait(2))
+            worker = window._content_preview_thread
+            window.preview_text_enabled = False
+            with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+                path = os.path.join(root, 'a.txt')
+                with open(path, 'w', encoding='utf-8') as stream:
+                    stream.write('content')
+                window.preview_file(path)
+            self.assertTrue(worker.isInterruptionRequested())
+            self.assertIn(worker, window._zombie_threads)
+            self.assertIsNone(window._content_preview_thread)
+            gate.set()
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.005)
+            self.assertNotIn(
+                mock.call('obsolete'),
+                window.preview_tab.setPlainText.call_args_list,
+            )
+        finally:
+            gate.set()
+            for child in window.findChildren(main.PreviewReadThread):
+                child.wait(5000)
+            self.app.processEvents()
+            window.deleteLater()
+
     def test_close_timeout_can_cancel_pending_update(self):
         window = SimpleNamespace(_close_retry_count=30, _pending_update_command=['update'], close=mock.Mock())
         with mock.patch.object(main.QMessageBox, 'question', return_value=main.QMessageBox.No):
@@ -1591,6 +1899,571 @@ class UpdateDownloadSafetyTests(unittest.TestCase):
             self.assertTrue(os.path.exists(thread.part_path))
             self.assertEqual(len(failed), 0)
 
+    def test_old_and_new_downloads_never_share_part_or_delete_each_other(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            save_path = os.path.join(root, 'update.exe')
+            old = main.UpdateDownloadThread('https://example.invalid/update.exe', save_path)
+            new = main.UpdateDownloadThread('https://example.invalid/update.exe', save_path)
+            try:
+                old._claim_part_path()
+                old_part = old.part_path
+                with open(old_part, 'wb') as stream:
+                    stream.write(b'old-partial')
+                new._claim_part_path()
+                self.assertNotEqual(new.part_path, old_part)
+                with open(new.part_path, 'wb') as stream:
+                    stream.write(b'new-partial')
+                # 旧任务清理自己未完成的 .part 时不能删除新任务的 .part
+                self.assertIsNone(old._reset_partial())
+                self.assertFalse(os.path.exists(old_part))
+                self.assertTrue(os.path.exists(new.part_path))
+                self.assertEqual(read_text(new.part_path), 'new-partial')
+            finally:
+                old._release_part_claim()
+                new._release_part_claim()
+
+    def test_stale_part_lock_is_reclaimed_for_resume(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            save_path = os.path.join(root, 'update.exe')
+            thread = main.UpdateDownloadThread('https://example.invalid/update.exe', save_path)
+            child = subprocess.Popen([sys.executable, '-c', 'pass'])
+            child.wait()
+            with open(thread.part_path + '.lock', 'w', encoding='ascii') as stream:
+                stream.write('%d dead' % child.pid)
+            thread._claim_part_path()
+            try:
+                self.assertEqual(
+                    thread.part_path,
+                    save_path + '.' + thread._url_fingerprint + '.part',
+                )
+                self.assertIsNotNone(thread._part_lock_token)
+            finally:
+                thread._release_part_claim()
+
+    def test_lock_owner_alive_uses_process_state(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            thread = main.UpdateDownloadThread(
+                'https://example.invalid/update.exe',
+                os.path.join(root, 'update.exe'),
+            )
+            lock_path = os.path.join(root, 'owner.lock')
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'])
+            try:
+                with open(lock_path, 'w', encoding='ascii') as stream:
+                    stream.write('%d token' % child.pid)
+                self.assertTrue(thread._lock_owner_alive(lock_path))
+            finally:
+                child.terminate()
+                child.wait()
+            with open(lock_path, 'w', encoding='ascii') as stream:
+                stream.write('%d token' % child.pid)
+            self.assertFalse(thread._lock_owner_alive(lock_path))
+
+    def test_random_orphan_part_is_found_on_next_claim(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            save_path = os.path.join(root, 'update.exe')
+            holder = main.UpdateDownloadThread('https://example.invalid/update.exe', save_path)
+            orphan = main.UpdateDownloadThread('https://example.invalid/update.exe', save_path)
+            finder = main.UpdateDownloadThread('https://example.invalid/update.exe', save_path)
+            try:
+                holder._claim_part_path()
+                orphan._claim_part_path()
+                self.assertNotEqual(orphan.part_path, holder.part_path)
+                with open(orphan.part_path, 'wb') as stream:
+                    stream.write(b'partial')
+                orphan._release_part_claim()
+                finder._claim_part_path()
+                self.assertEqual(finder.part_path, orphan.part_path)
+            finally:
+                holder._release_part_claim()
+                finder._release_part_claim()
+
+    def test_random_orphan_is_adopted_after_all_tasks_exit_and_resumed(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            save_path = os.path.join(root, 'update.exe')
+            holder = main.UpdateDownloadThread('https://example.invalid/update.exe', save_path)
+            orphan = main.UpdateDownloadThread('https://example.invalid/update.exe', save_path)
+            finder = main.UpdateDownloadThread('https://example.invalid/update.exe', save_path)
+            try:
+                holder._claim_part_path()
+                orphan._claim_part_path()
+                orphan_part = orphan.part_path
+                with open(orphan_part, 'wb') as stream:
+                    stream.write(b'hel')
+                orphan._release_part_claim()
+                holder._release_part_claim()
+                self.assertFalse(os.path.exists(holder._default_part_path))
+                finder._claim_part_path()
+                self.assertEqual(finder.part_path, orphan_part)
+                response = mock.MagicMock()
+                response.getcode.return_value = 206
+                response.headers = {'Content-Range': 'bytes 3-4/5'}
+                response.read.side_effect = [b'lo', b'']
+                with mock.patch.object(
+                    main, '_urlopen_with_proxy', return_value=response
+                ) as request:
+                    self.assertTrue(finder._download_once(1))
+                self.assertEqual(read_text(save_path), 'hello')
+                self.assertEqual(
+                    request.call_args.args[0].get_header('Range'), 'bytes=3-'
+                )
+            finally:
+                holder._release_part_claim()
+                finder._release_part_claim()
+
+    def test_empty_default_part_does_not_hide_random_orphan(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            save_path = os.path.join(root, 'update.exe')
+            thread = main.UpdateDownloadThread('https://example.invalid/update.exe', save_path)
+            default_part = thread._default_part_path
+            with open(default_part, 'wb'):
+                pass
+            random_part = save_path + '.' + thread._url_fingerprint + '.abcdef.part'
+            with open(random_part, 'wb') as stream:
+                stream.write(b'partial')
+            try:
+                thread._claim_part_path()
+                self.assertEqual(thread.part_path, random_part)
+            finally:
+                thread._release_part_claim()
+
+    def test_locked_random_part_is_not_shared(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            save_path = os.path.join(root, 'update.exe')
+            default_owner = main.UpdateDownloadThread(
+                'https://example.invalid/update.exe', save_path
+            )
+            busy = main.UpdateDownloadThread('https://example.invalid/update.exe', save_path)
+            finder = main.UpdateDownloadThread(
+                'https://example.invalid/update.exe', save_path
+            )
+            try:
+                default_owner._claim_part_path()
+                busy._claim_part_path()
+                with open(busy.part_path, 'wb') as stream:
+                    stream.write(b'busy')
+                finder._claim_part_path()
+                self.assertNotEqual(finder.part_path, busy.part_path)
+                self.assertTrue(os.path.exists(busy.part_path))
+                self.assertEqual(read_text(busy.part_path), 'busy')
+            finally:
+                default_owner._release_part_claim()
+                busy._release_part_claim()
+                finder._release_part_claim()
+
+    def test_missing_digest_blocks_automatic_install(self):
+        sender = object()
+        window = SimpleNamespace(
+            _check_update_thread=sender,
+            sender=lambda: sender,
+            _safe_stop_thread=mock.Mock(),
+            statusBar=mock.Mock(),
+            _can_update_in_place=lambda: (True, ''),
+            _ask_download_update=lambda message, can_update: 'update',
+            _download_update_asset=mock.Mock(),
+            _ask_apply_update=mock.Mock(),
+            _open_url=mock.Mock(),
+        )
+        for name in ('_is_newer_version', '_parse_version_tuple', '_pick_release_exe_asset'):
+            setattr(window, name, getattr(main.MainWindow, name).__get__(window))
+        payload = {
+            'tag_name': 'v9.9.9',
+            'html_url': 'https://github.com/FengBujue0104/SeavoExplorer/releases/tag/v9.9.9',
+            'assets': [{
+                'name': 'SeavoExplorer.exe',
+                'size': 123,
+                'browser_download_url': 'https://github.com/example.exe',
+                'digest': '',
+            }],
+        }
+        with mock.patch.object(main.QMessageBox, 'warning') as warning:
+            main.MainWindow._on_update_check_ready(window, payload)
+        window._download_update_asset.assert_not_called()
+        window._ask_apply_update.assert_not_called()
+        self.assertIn('SHA-256', warning.call_args.args[2])
+
+
+class TargetRootRaceTests(unittest.TestCase):
+    def test_extraction_aborts_when_target_root_is_replaced_before_commit(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            working = os.path.join(root, 'work')
+            os.mkdir(working)
+            archive = os.path.join(working, 'payload.7z')
+            with open(archive, 'wb') as stream:
+                stream.write(b'A')
+            moved = os.path.join(root, 'work-moved')
+            original_validate = main._validate_staged_tree
+            manifest = [{
+                'name': 'doc.txt', 'size': 1, 'compressed_size': 1,
+                'is_dir': False, 'encrypted': False,
+                'is_link': False, 'is_special': False,
+            }]
+
+            def fake_extract(_sevenzip, _archive, stage_dir, _cancel, _callback):
+                with open(os.path.join(stage_dir, 'doc.txt'), 'wb') as stream:
+                    stream.write(b'A')
+
+            def validate_then_replace(
+                stage_dir, manifest, is_canceled, expected_stage_identity=None
+            ):
+                result = original_validate(
+                    stage_dir, manifest, is_canceled, expected_stage_identity
+                )
+                os.rename(working, moved)
+                os.mkdir(working)
+                return result
+
+            with mock.patch.object(main, '_inspect_7z_archive', return_value=manifest):
+                with mock.patch.object(main, '_extract_7z_to_stage', side_effect=fake_extract):
+                    with mock.patch.object(
+                        main, '_validate_staged_tree', side_effect=validate_then_replace
+                    ):
+                        with self.assertRaises(main.ArchiveSafetyError) as context:
+                            main._transactional_extract_archive(archive, sevenzip='fake7z')
+            self.assertIn('目标目录已被替换', str(context.exception))
+            self.assertEqual(os.listdir(working), [])
+            self.assertTrue(os.path.exists(os.path.join(moved, 'payload.7z')))
+
+    def test_file_paste_aborts_when_target_dir_is_replaced_before_commit(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            target = os.path.join(root, 'target')
+            os.mkdir(target)
+            source = os.path.join(root, 'source.txt')
+            with open(source, 'w', encoding='utf-8') as stream:
+                stream.write('payload')
+            moved = os.path.join(root, 'target-moved')
+            original_copy = main._copy_stable_content
+
+            def copy_then_replace(path, destination, is_canceled, snapshot):
+                original_copy(path, destination, is_canceled, snapshot)
+                os.rename(target, moved)
+                os.mkdir(target)
+
+            with mock.patch.object(
+                main, '_copy_stable_content', side_effect=copy_then_replace
+            ):
+                with self.assertRaises((OSError, main.ArchiveSafetyError)):
+                    main.MainWindow._paste_single(SimpleNamespace(), source, target)
+            self.assertEqual(os.listdir(target), [])
+            self.assertEqual(read_text(source), 'payload')
+
+    def test_directory_paste_aborts_when_target_dir_is_replaced_before_commit(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            target = os.path.join(root, 'target')
+            os.mkdir(target)
+            source = os.path.join(root, 'tree')
+            os.mkdir(source)
+            with open(os.path.join(source, 'f.txt'), 'w', encoding='utf-8') as stream:
+                stream.write('payload')
+            moved = os.path.join(root, 'target-moved')
+            original_copytree = main.shutil.copytree
+
+            def copytree_then_replace(*args, **kwargs):
+                result = original_copytree(*args, **kwargs)
+                os.rename(target, moved)
+                os.mkdir(target)
+                return result
+
+            with mock.patch.object(
+                main.shutil, 'copytree', side_effect=copytree_then_replace
+            ):
+                with self.assertRaises((OSError, main.ArchiveSafetyError)):
+                    main.MainWindow._paste_single(SimpleNamespace(), source, target)
+            self.assertEqual(os.listdir(target), [])
+            self.assertEqual(read_text(os.path.join(source, 'f.txt')), 'payload')
+
+    def test_directory_paste_keeps_committed_copy_when_cleanup_fails(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            target = os.path.join(root, 'target')
+            os.mkdir(target)
+            source = os.path.join(root, 'tree')
+            os.mkdir(source)
+            with open(os.path.join(source, 'f.txt'), 'w', encoding='utf-8') as stream:
+                stream.write('payload')
+            original_remove = main._remove_owned_tree
+
+            def block_staging(path):
+                if '.seavo-copy-' in path:
+                    raise PermissionError('locked')
+                return original_remove(path)
+
+            stub = SimpleNamespace()
+            with mock.patch.object(main, '_remove_owned_tree', side_effect=block_staging):
+                destination = main.MainWindow._paste_single(stub, source, target)
+            self.assertTrue(os.path.exists(os.path.join(destination, 'f.txt')))
+            self.assertEqual(
+                read_text(os.path.join(destination, 'f.txt')), 'payload'
+            )
+            self.assertIn('.seavo-copy-', stub._paste_cleanup_leftover)
+
+    def test_old_archive_aborts_when_old_dir_is_replaced_before_commit(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            source = os.path.join(root, 'doc.txt')
+            with open(source, 'w', encoding='utf-8') as stream:
+                stream.write('payload')
+            old_dir = os.path.join(root, 'old')
+            moved_old = os.path.join(root, 'old-moved')
+            original_lexists = os.path.lexists
+            triggered = {'value': False}
+
+            def lexists_then_replace(path):
+                if not triggered['value'] and os.path.basename(path) == 'doc.txt':
+                    triggered['value'] = True
+                    os.rename(old_dir, moved_old)
+                    os.mkdir(old_dir)
+                return original_lexists(path)
+
+            window = SimpleNamespace(
+                _reset_preview=mock.Mock(),
+                statusBar=mock.Mock(),
+            )
+            with mock.patch.object(main.os.path, 'lexists', side_effect=lexists_then_replace):
+                with mock.patch.object(main.QMessageBox, 'warning') as warning:
+                    main.MainWindow.archive_to_old_folder(window, [source])
+            self.assertTrue(triggered['value'])
+            self.assertTrue(os.path.exists(source))
+            self.assertEqual(os.listdir(old_dir), [])
+            self.assertEqual(warning.call_count, 1)
+            self.assertIn('归档', warning.call_args.args[1])
+
+    def test_paste_rejects_swapped_staging(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            target = os.path.join(root, 'target')
+            os.mkdir(target)
+            source = os.path.join(root, 'tree')
+            os.mkdir(source)
+            with open(os.path.join(source, 'one.txt'), 'w', encoding='utf-8') as stream:
+                stream.write('one')
+            original_copytree = main.shutil.copytree
+
+            def copytree_then_swap(source_arg, staged, **kwargs):
+                result = original_copytree(source_arg, staged, **kwargs)
+                os.rename(staged, staged + '.orig')
+                os.mkdir(staged)
+                with open(os.path.join(staged, 'later.txt'), 'w', encoding='utf-8') as stream:
+                    stream.write('later')
+                return result
+
+            with mock.patch.object(
+                main.shutil, 'copytree', side_effect=copytree_then_swap
+            ):
+                with self.assertRaises(main.ArchiveSafetyError):
+                    main.MainWindow._paste_single(SimpleNamespace(), source, target)
+            self.assertFalse(os.path.exists(os.path.join(target, 'tree')))
+            self.assertFalse(os.path.exists(os.path.join(target, 'tree_副本1')))
+            staging_dirs = [
+                name for name in os.listdir(target) if name.startswith('.seavo-copy-')
+            ]
+            self.assertEqual(len(staging_dirs), 1)
+            replacement = os.path.join(target, staging_dirs[0], 'copy', 'later.txt')
+            self.assertEqual(read_text(replacement), 'later')
+            self.assertEqual(read_text(os.path.join(source, 'one.txt')), 'one')
+
+    def test_paste_rejects_swapped_empty_staged_copy(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            target = os.path.join(root, 'target')
+            os.mkdir(target)
+            source = os.path.join(root, 'tree')
+            os.mkdir(source)
+            original_copytree = main.shutil.copytree
+
+            def copytree_then_swap(source_arg, staged, **kwargs):
+                result = original_copytree(source_arg, staged, **kwargs)
+                os.rename(staged, staged + '.orig')
+                os.mkdir(staged)
+                return result
+
+            with mock.patch.object(
+                main.shutil, 'copytree', side_effect=copytree_then_swap
+            ):
+                with self.assertRaises(main.ArchiveSafetyError):
+                    main.MainWindow._paste_single(SimpleNamespace(), source, target)
+            self.assertFalse(os.path.exists(os.path.join(target, 'tree')))
+            staging_dirs = [
+                name for name in os.listdir(target) if name.startswith('.seavo-copy-')
+            ]
+            self.assertEqual(len(staging_dirs), 1)
+            staging = os.path.join(target, staging_dirs[0])
+            self.assertTrue(os.path.isdir(os.path.join(staging, 'copy')))
+            self.assertTrue(os.path.isdir(os.path.join(staging, 'copy.orig')))
+
+    def test_paste_rejects_replaced_outer_staging(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            target = os.path.join(root, 'target')
+            os.mkdir(target)
+            source = os.path.join(root, 'tree')
+            os.mkdir(source)
+            with open(os.path.join(source, 'one.txt'), 'w', encoding='utf-8') as stream:
+                stream.write('one')
+            original_copytree = main.shutil.copytree
+
+            def copytree_then_replace_outer(source_arg, staged, **kwargs):
+                result = original_copytree(source_arg, staged, **kwargs)
+                staging_root = os.path.dirname(staged)
+                os.rename(staging_root, staging_root + '.orig')
+                os.mkdir(staging_root)
+                return result
+
+            with mock.patch.object(
+                main.shutil, 'copytree', side_effect=copytree_then_replace_outer
+            ):
+                with self.assertRaises(main.ArchiveSafetyError):
+                    main.MainWindow._paste_single(SimpleNamespace(), source, target)
+            self.assertFalse(os.path.exists(os.path.join(target, 'tree')))
+            names = os.listdir(target)
+            self.assertTrue(any(name.endswith('.orig') for name in names))
+            staging_dirs = [
+                name for name in names
+                if name.startswith('.seavo-copy-') and not name.endswith('.orig')
+            ]
+            self.assertEqual(len(staging_dirs), 1)
+            self.assertEqual(os.listdir(os.path.join(target, staging_dirs[0])), [])
+            backup = [name for name in names if name.endswith('.orig')][0]
+            self.assertTrue(
+                os.path.exists(os.path.join(target, backup, 'copy', 'one.txt'))
+            )
+
+    def test_paste_aborts_when_staged_replaced_during_name_conflict_retry(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            target = os.path.join(root, 'target')
+            os.mkdir(target)
+            existing = os.path.join(target, 'tree')
+            os.mkdir(existing)
+            with open(os.path.join(existing, 'keep.txt'), 'w', encoding='utf-8') as stream:
+                stream.write('old')
+            source = os.path.join(root, 'src', 'tree')
+            os.makedirs(source)
+            with open(os.path.join(source, 'one.txt'), 'w', encoding='utf-8') as stream:
+                stream.write('one')
+            original_lexists = os.path.lexists
+            triggered = {'value': False}
+
+            def lexists_then_replace(path):
+                if not triggered['value'] and path == existing:
+                    triggered['value'] = True
+                    for name in os.listdir(target):
+                        if name.startswith('.seavo-copy-'):
+                            staged = os.path.join(target, name, 'copy')
+                            os.rename(staged, staged + '.orig')
+                            os.mkdir(staged)
+                            with open(
+                                os.path.join(staged, 'later.txt'), 'w', encoding='utf-8'
+                            ) as stream:
+                                stream.write('later')
+                            break
+                return original_lexists(path)
+
+            with mock.patch.object(main.os.path, 'lexists', side_effect=lexists_then_replace):
+                with self.assertRaises(main.ArchiveSafetyError):
+                    main.MainWindow._paste_single(SimpleNamespace(), source, target)
+            self.assertTrue(triggered['value'])
+            self.assertEqual(read_text(os.path.join(existing, 'keep.txt')), 'old')
+            self.assertFalse(os.path.exists(os.path.join(target, 'tree_副本1')))
+
+    def test_extract_rejects_swapped_stage_single_and_multi(self):
+        for entries in (('doc.txt',), ('a.txt', 'b.txt')):
+            with self.subTest(entries=entries), tempfile.TemporaryDirectory(
+                dir=TEST_TMP_ROOT
+            ) as root:
+                working = os.path.join(root, 'work')
+                os.mkdir(working)
+                archive = os.path.join(working, 'payload.zip')
+                with zipfile.ZipFile(archive, 'w') as zf:
+                    for entry in entries:
+                        zf.writestr(entry, 'A')
+                original_validate = main._validate_staged_tree
+
+                def validate_then_swap(
+                    stage_dir, manifest, is_canceled, expected_stage_identity=None
+                ):
+                    result = original_validate(
+                        stage_dir, manifest, is_canceled, expected_stage_identity
+                    )
+                    os.rename(stage_dir, stage_dir + '.orig')
+                    os.mkdir(stage_dir)
+                    with open(
+                        os.path.join(stage_dir, 'later.txt'), 'w', encoding='utf-8'
+                    ) as stream:
+                        stream.write('later')
+                    return result
+
+                with mock.patch.object(
+                    main, '_validate_staged_tree', side_effect=validate_then_swap
+                ):
+                    with self.assertRaises(main.ArchiveSafetyError):
+                        main._transactional_extract_archive(archive)
+                names = os.listdir(working)
+                self.assertNotIn('payload', names)
+                self.assertIn('payload.zip', names)
+                for entry in entries:
+                    self.assertNotIn(entry, names)
+                replacements = []
+                for name in names:
+                    if name.startswith('.seavo-extract-') and not name.endswith('.orig'):
+                        candidate = os.path.join(working, name, 'later.txt')
+                        if os.path.exists(candidate):
+                            replacements.append(candidate)
+                self.assertEqual(len(replacements), 1)
+                self.assertEqual(read_text(replacements[0]), 'later')
+
+    def test_commit_rejects_replaced_child(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            stage = os.path.join(root, 'stage')
+            tree = os.path.join(stage, 'tree')
+            os.makedirs(tree)
+            child = os.path.join(tree, 'file.txt')
+            with open(child, 'w', encoding='utf-8') as stream:
+                stream.write('old')
+            snapshot = main._collect_tree_snapshot(stage)
+            stage_identity = main._directory_identity(stage)
+            parent = os.path.join(root, 'parent')
+            os.mkdir(parent)
+            parent_identity = main._directory_identity(parent)
+            os.rename(child, child + '.orig')
+            with open(child, 'w', encoding='utf-8') as stream:
+                stream.write('new')
+            with mock.patch.object(main, '_rename_without_overwrite') as rename:
+                with self.assertRaises(main.ArchiveSafetyError):
+                    main._commit_staged_extraction(
+                        stage, parent, 'payload',
+                        stage_identity, parent_identity, snapshot,
+                    )
+            rename.assert_not_called()
+            self.assertEqual(os.listdir(parent), [])
+            self.assertEqual(read_text(child), 'new')
+            self.assertEqual(read_text(child + '.orig'), 'old')
+
+    def test_commit_rejects_swapped_stage_root(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            stage = os.path.join(root, 'stage')
+            os.makedirs(os.path.join(stage, 'tree'))
+            with open(
+                os.path.join(stage, 'tree', 'file.txt'), 'w', encoding='utf-8'
+            ) as stream:
+                stream.write('old')
+            snapshot = main._collect_tree_snapshot(stage)
+            stage_identity = main._directory_identity(stage)
+            parent = os.path.join(root, 'parent')
+            os.mkdir(parent)
+            parent_identity = main._directory_identity(parent)
+            os.rename(stage, stage + '.orig')
+            os.makedirs(os.path.join(stage, 'tree'))
+            with open(
+                os.path.join(stage, 'tree', 'file.txt'), 'w', encoding='utf-8'
+            ) as stream:
+                stream.write('new')
+            with mock.patch.object(main, '_rename_without_overwrite') as rename:
+                with self.assertRaises(main.ArchiveSafetyError):
+                    main._commit_staged_extraction(
+                        stage, parent, 'payload',
+                        stage_identity, parent_identity, snapshot,
+                    )
+            rename.assert_not_called()
+            self.assertEqual(os.listdir(parent), [])
+            self.assertEqual(
+                read_text(os.path.join(stage, 'tree', 'file.txt')), 'new'
+            )
+
 
 class ArchiveSafetyTests(unittest.TestCase):
     def setUp(self):
@@ -1601,8 +2474,203 @@ class ArchiveSafetyTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def assert_no_staging(self):
-        leftovers = [name for name in os.listdir(self.root) if name.startswith('.seavo-extract-')]
+        leftovers = [
+            name for name in os.listdir(self.root)
+            if name.startswith(('.seavo-extract-', '.seavo-archive-copy-'))
+        ]
         self.assertEqual(leftovers, [])
+
+    def test_cleanup_refuses_wrong_or_missing_directory_identity(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            directory = tempfile.mkdtemp(dir=root)
+            marker = os.path.join(directory, 'keep.txt')
+            with open(marker, 'w', encoding='utf-8') as stream:
+                stream.write('keep')
+            result = main._cleanup_owned_tree(directory, ('wrong', 'id'))
+            self.assertEqual(result.leftover, directory)
+            self.assertTrue(result.replaced)
+            self.assertTrue(os.path.exists(marker))
+            result = main._cleanup_owned_tree(directory, None)
+            self.assertEqual(result.leftover, directory)
+            self.assertTrue(result.replaced)
+            self.assertTrue(os.path.exists(marker))
+            result = main._cleanup_owned_tree(
+                directory, main._directory_identity(directory)
+            )
+            self.assertIsNone(result.leftover)
+            self.assertFalse(result.replaced)
+            self.assertFalse(os.path.exists(directory))
+
+    def test_cleanup_stops_after_root_replacement(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            directory = tempfile.mkdtemp(dir=root)
+            original_marker = os.path.join(directory, 'old.txt')
+            with open(original_marker, 'w', encoding='utf-8') as stream:
+                stream.write('old')
+            identity = main._directory_identity(directory)
+            moved = os.path.join(root, 'moved')
+            calls = {'remove': 0, 'writable': 0, 'after_replace': 0}
+            replaced = {'value': False}
+            original_remove = main._remove_owned_tree
+
+            def remove_then_replace(path):
+                calls['remove'] += 1
+                if not replaced['value']:
+                    replaced['value'] = True
+                    os.rename(directory, moved)
+                    os.mkdir(directory)
+                    marker = os.path.join(directory, 'new.txt')
+                    with open(marker, 'w', encoding='utf-8') as stream:
+                        stream.write('new')
+                    os.chmod(marker, stat.S_IREAD)
+                    raise PermissionError('replaced')
+                calls['after_replace'] += 1
+                return original_remove(path)
+
+            def track_writable(path):
+                calls['writable'] += 1
+                if replaced['value']:
+                    calls['after_replace'] += 1
+
+            with mock.patch.object(main, '_remove_owned_tree', side_effect=remove_then_replace):
+                with mock.patch.object(main, '_make_owned_tree_writable', side_effect=track_writable):
+                    result = main._cleanup_owned_tree(directory, identity)
+            self.assertEqual(result.leftover, directory)
+            self.assertTrue(result.replaced)
+            self.assertEqual(calls['after_replace'], 0)
+            self.assertEqual(calls['writable'], 0)
+            marker = os.path.join(directory, 'new.txt')
+            self.assertTrue(os.path.exists(marker))
+            self.assertEqual(read_text(marker), 'new')
+            self.assertTrue(os.stat(marker).st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+            self.assertEqual(read_text(original_marker.replace(directory, moved)), 'old')
+
+    def test_cleanup_stops_when_root_replaced_during_wait(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            directory = tempfile.mkdtemp(dir=root)
+            identity = main._directory_identity(directory)
+            moved = os.path.join(root, 'moved')
+            calls = {'remove': 0, 'writable': 0, 'after_replace': 0}
+            replaced = {'value': False}
+
+            def remove_once(path):
+                calls['remove'] += 1
+                if calls['remove'] > 1:
+                    calls['after_replace'] += 1
+                raise PermissionError('busy')
+
+            def writable(path):
+                calls['writable'] += 1
+
+            def replace_during_sleep(_seconds):
+                replaced['value'] = True
+                os.rename(directory, moved)
+                os.mkdir(directory)
+                with open(os.path.join(directory, 'new.txt'), 'w', encoding='utf-8') as stream:
+                    stream.write('new')
+
+            with mock.patch.object(main, '_remove_owned_tree', side_effect=remove_once):
+                with mock.patch.object(main, '_make_owned_tree_writable', side_effect=writable):
+                    with mock.patch.object(main.time, 'sleep', side_effect=replace_during_sleep):
+                        result = main._cleanup_owned_tree(directory, identity)
+            self.assertTrue(replaced['value'])
+            self.assertEqual(result.leftover, directory)
+            self.assertTrue(result.replaced)
+            self.assertEqual(calls['after_replace'], 0)
+            self.assertEqual(calls['writable'], 1)
+            self.assertTrue(os.path.exists(os.path.join(directory, 'new.txt')))
+
+    def test_private_copy_cancel_reports_cleanup_failure(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            source = os.path.join(root, 'sample.7z')
+            with open(source, 'wb') as stream:
+                stream.write(b'A')
+            original_remove = main._remove_owned_tree
+
+            def block_copy(path):
+                if '.seavo-archive-copy-' in path:
+                    raise PermissionError('locked')
+                return original_remove(path)
+
+            with mock.patch.object(
+                main, '_copy_stable_content',
+                side_effect=main.ArchiveExtractionCanceled('复制被取消'),
+            ):
+                with mock.patch.object(main, '_remove_owned_tree', side_effect=block_copy):
+                    with self.assertRaises(main.ArchiveExtractionCanceled) as context:
+                        main._make_private_archive_copy(source, lambda: False)
+            message = str(context.exception)
+            self.assertIn('复制被取消', message)
+            self.assertIn('.seavo-archive-copy-', message)
+            self.assertIn('未能自动清理', message)
+
+    def test_stage_cancel_reports_cleanup_failure(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            archive = os.path.join(root, 'payload.zip')
+            with zipfile.ZipFile(archive, 'w') as zf:
+                zf.writestr('doc.txt', 'payload')
+            original_remove = main._remove_owned_tree
+
+            def block_stage(path):
+                if '.seavo-extract-' in path:
+                    raise PermissionError('locked')
+                return original_remove(path)
+
+            with mock.patch.object(
+                main, '_extract_zip_to_stage',
+                side_effect=main.ArchiveExtractionCanceled('写入被取消'),
+            ):
+                with mock.patch.object(main, '_remove_owned_tree', side_effect=block_stage):
+                    with self.assertRaises(main.ArchiveExtractionCanceled) as context:
+                        main._transactional_extract_archive(archive)
+            message = str(context.exception)
+            self.assertIn('写入被取消', message)
+            self.assertIn('.seavo-extract-', message)
+            self.assertIn('未能自动清理', message)
+
+    def test_progress_callback_error_after_copy_cleans_copy_directory(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            source = os.path.join(root, 'sample.7z')
+            with open(source, 'wb') as stream:
+                stream.write(b'A')
+            calls = {'count': 0}
+
+            def progress(text):
+                calls['count'] += 1
+                if calls['count'] == 2:
+                    raise RuntimeError('callback failed')
+
+            with self.assertRaises(RuntimeError):
+                main._transactional_extract_archive(
+                    source, sevenzip='fake7z', progress_callback=progress
+                )
+            self.assert_no_staging()
+
+    def test_multivolume_rar_detection_is_case_insensitive_and_fails_closed(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            first = os.path.join(root, 'Sample.PART1.RAR')
+            with open(first, 'wb') as stream:
+                stream.write(b'A')
+            second = os.path.join(root, 'sample.part2.rar')
+            with open(second, 'wb') as stream:
+                stream.write(b'B')
+            self.assertTrue(main._is_multivolume_archive(first))
+            with mock.patch.object(
+                main.os, 'listdir', side_effect=PermissionError('denied')
+            ):
+                with self.assertRaises(main.ArchiveSafetyError):
+                    main._is_multivolume_archive(first)
+
+    def _fake_7z_manifest(self, name='doc.txt', size=1):
+        return [{
+            'name': name,
+            'size': size,
+            'compressed_size': size,
+            'is_dir': False,
+            'encrypted': False,
+            'is_link': False,
+            'is_special': False,
+        }]
 
     def test_existing_single_file_is_renamed_not_overwritten(self):
         existing = os.path.join(self.root, 'doc.txt')
@@ -1685,9 +2753,14 @@ class ArchiveSafetyTests(unittest.TestCase):
         canceled = {'value': False}
         original_validate = main._validate_staged_tree
 
-        def validate_then_cancel(stage_dir, manifest, is_canceled):
-            original_validate(stage_dir, manifest, is_canceled)
+        def validate_then_cancel(
+            stage_dir, manifest, is_canceled, expected_stage_identity=None
+        ):
+            result = original_validate(
+                stage_dir, manifest, is_canceled, expected_stage_identity
+            )
             canceled['value'] = True
+            return result
 
         with mock.patch.object(main, '_validate_staged_tree', side_effect=validate_then_cancel):
             with self.assertRaises(main.ArchiveExtractionCanceled):
@@ -1697,6 +2770,222 @@ class ArchiveSafetyTests(unittest.TestCase):
                 )
         self.assertFalse(os.path.exists(os.path.join(self.root, 'payload.txt')))
         self.assert_no_staging()
+
+    def test_cancel_signal_carries_cleanup_leftover_message(self):
+        thread = main.ArchiveExtractThread('payload.zip', None, None)
+        messages = []
+        thread.extract_canceled.connect(messages.append)
+        with mock.patch.object(
+            main,
+            '_transactional_extract_archive',
+            side_effect=main.ArchiveExtractionCanceled('残留临时目录 C:/tmp/x'),
+        ):
+            thread.run()
+        self.assertEqual(messages, ['残留临时目录 C:/tmp/x'])
+
+    def test_7z_extract_uses_private_copy_after_source_replacement(self):
+        source = os.path.join(self.root, 'sample.7z')
+        with open(source, 'wb') as stream:
+            stream.write(b'A')
+        seen = {}
+
+        def fake_inspect(_sevenzip, archive_path, _is_canceled, _process_callback):
+            seen['inspect'] = os.path.abspath(archive_path)
+            self.assertNotEqual(os.path.abspath(archive_path), os.path.abspath(source))
+            with open(archive_path, 'rb') as stream:
+                self.assertEqual(stream.read(), b'A')
+            # 模拟预检与解压之间源被原位替换为同长度 B
+            with open(source, 'wb') as stream:
+                stream.write(b'B')
+            return self._fake_7z_manifest()
+
+        def fake_extract(_sevenzip, archive_path, stage_dir, _is_canceled, _process_callback):
+            seen['extract'] = os.path.abspath(archive_path)
+            with open(archive_path, 'rb') as stream:
+                data = stream.read()
+            with open(os.path.join(stage_dir, 'doc.txt'), 'wb') as stream:
+                stream.write(data)
+
+        with mock.patch.object(main, '_inspect_7z_archive', side_effect=fake_inspect):
+            with mock.patch.object(main, '_extract_7z_to_stage', side_effect=fake_extract):
+                destination = main._transactional_extract_archive(source, sevenzip='fake7z')
+
+        self.assertEqual(seen['inspect'], seen['extract'])
+        self.assertEqual(read_text(destination), 'A')
+        self.assertEqual(read_text(source), 'B')
+        self.assert_no_staging()
+
+    def test_7z_copy_failure_or_cancel_leaves_no_copy(self):
+        source = os.path.join(self.root, 'sample.7z')
+        with open(source, 'wb') as stream:
+            stream.write(b'A')
+        with mock.patch.object(
+            main, '_ensure_archive_disk_space', side_effect=main.ArchiveSafetyError('空间不足')
+        ):
+            with self.assertRaises(main.ArchiveSafetyError):
+                main._transactional_extract_archive(source, sevenzip='fake7z')
+        self.assert_no_staging()
+        with self.assertRaises(main.ArchiveExtractionCanceled):
+            main._transactional_extract_archive(
+                source,
+                sevenzip='fake7z',
+                is_canceled=lambda: True,
+            )
+        self.assert_no_staging()
+        self.assertEqual(read_text(source), 'A')
+
+    def test_private_copy_space_check_does_not_double_count_copy_size(self):
+        source = os.path.join(self.root, 'sample.7z')
+        with open(source, 'wb') as stream:
+            stream.write(b'A')
+        manifest = self._fake_7z_manifest()
+
+        def fake_extract(_sevenzip, _archive, stage_dir, _cancel, _callback):
+            with open(os.path.join(stage_dir, 'doc.txt'), 'wb') as stream:
+                stream.write(b'A')
+
+        free = main.ARCHIVE_DISK_SAFETY_MIN + 1
+        usage = SimpleNamespace(free=free)
+        with mock.patch.object(main, '_inspect_7z_archive', return_value=manifest):
+            with mock.patch.object(main, '_extract_7z_to_stage', side_effect=fake_extract):
+                with mock.patch.object(main.shutil, 'disk_usage', return_value=usage):
+                    destination = main._transactional_extract_archive(
+                        source, sevenzip='fake7z'
+                    )
+        self.assertEqual(read_text(destination), 'A')
+        self.assert_no_staging()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows 文件共享保护')
+    def test_private_copy_guard_blocks_rewrite_and_replace(self):
+        source = os.path.join(self.root, 'sample.7z')
+        with open(source, 'wb') as stream:
+            stream.write(b'A')
+        copy_dir, copy_path = main._make_private_archive_copy(source, lambda: False)
+        try:
+            guard = main._open_private_copy_guard(copy_path)
+            try:
+                with self.assertRaises(OSError):
+                    with open(copy_path, 'wb') as stream:
+                        stream.write(b'B')
+                replacement = os.path.join(self.root, 'replacement.7z')
+                with open(replacement, 'wb') as stream:
+                    stream.write(b'B')
+                with self.assertRaises(OSError):
+                    os.replace(replacement, copy_path)
+                self.assertEqual(read_text(copy_path), 'A')
+            finally:
+                main._close_private_copy_guard(guard)
+        finally:
+            main._cleanup_owned_tree(copy_dir, main._directory_identity(copy_dir))
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows 文件共享保护')
+    def test_7z_private_copy_in_place_change_is_aborted(self):
+        source = os.path.join(self.root, 'sample.7z')
+        with open(source, 'wb') as stream:
+            stream.write(b'A')
+        manifest = self._fake_7z_manifest()
+        state = {'write_blocked': False, 'replace_blocked': False}
+
+        def inspect_that_cannot_modify(_sevenzip, archive_path, _cancel, _callback):
+            try:
+                with open(archive_path, 'wb') as stream:
+                    stream.write(b'B')
+            except OSError:
+                state['write_blocked'] = True
+            replacement = os.path.join(self.root, 'replacement.7z')
+            with open(replacement, 'wb') as stream:
+                stream.write(b'B')
+            try:
+                os.replace(replacement, archive_path)
+            except OSError:
+                state['replace_blocked'] = True
+            raise main.ArchiveSafetyError('模拟工作副本被改写，已中止')
+
+        with mock.patch.object(
+            main, '_inspect_7z_archive', side_effect=inspect_that_cannot_modify
+        ):
+            with self.assertRaises(main.ArchiveSafetyError):
+                main._transactional_extract_archive(source, sevenzip='fake7z')
+        self.assertTrue(state['write_blocked'])
+        self.assertTrue(state['replace_blocked'])
+        self.assertFalse(os.path.exists(os.path.join(self.root, 'doc.txt')))
+
+    def test_7z_multivolume_archive_is_rejected_explicitly(self):
+        source = os.path.join(self.root, 'sample.part1.rar')
+        with open(source, 'wb') as stream:
+            stream.write(b'A')
+        with open(os.path.join(self.root, 'sample.part2.rar'), 'wb') as stream:
+            stream.write(b'B')
+        with self.assertRaises(main.ArchiveSafetyError) as context:
+            main._transactional_extract_archive(source, sevenzip='fake7z')
+        self.assertIn('分卷', str(context.exception))
+        self.assert_no_staging()
+
+    def test_readonly_staged_member_is_cleaned_after_validation_failure(self):
+        archive = os.path.join(self.root, 'payload.zip')
+        with zipfile.ZipFile(archive, 'w') as zf:
+            zf.writestr('doc.txt', 'payload')
+
+        def fake_extract(source, manifest, stage_dir, is_canceled, progress_callback):
+            path = os.path.join(stage_dir, 'doc.txt')
+            with open(path, 'wb') as stream:
+                stream.write(b'payload')
+            os.chmod(path, stat.S_IREAD)
+            raise main.ArchiveSafetyError('模拟校验失败')
+
+        with mock.patch.object(main, '_extract_zip_to_stage', side_effect=fake_extract):
+            with self.assertRaises(main.ArchiveSafetyError) as context:
+                main._transactional_extract_archive(archive)
+        message = str(context.exception)
+        self.assertIn('模拟校验失败', message)
+        self.assertNotIn('未能自动清理', message)
+        self.assert_no_staging()
+        self.assertFalse(os.path.exists(os.path.join(self.root, 'doc.txt')))
+
+    def test_leftover_stage_is_reported_with_reason_and_path(self):
+        archive = os.path.join(self.root, 'payload.zip')
+        with zipfile.ZipFile(archive, 'w') as zf:
+            zf.writestr('doc.txt', 'payload')
+        original_remove = main._remove_owned_tree
+
+        def block_stage(path):
+            if '.seavo-extract-' in path:
+                raise PermissionError('locked')
+            return original_remove(path)
+
+        with mock.patch.object(main, '_remove_owned_tree', side_effect=block_stage):
+            with mock.patch.object(
+                main, '_validate_staged_tree',
+                side_effect=main.ArchiveSafetyError('模拟校验失败'),
+            ):
+                with self.assertRaises(main.ArchiveSafetyError) as context:
+                    main._transactional_extract_archive(archive)
+        message = str(context.exception)
+        self.assertIn('模拟校验失败', message)
+        self.assertIn('.seavo-extract-', message)
+        self.assertIn('手动删除', message)
+        self.assertFalse(os.path.exists(os.path.join(self.root, 'doc.txt')))
+
+    def test_committed_extraction_keeps_success_when_stage_cleanup_fails(self):
+        archive = os.path.join(self.root, 'payload.zip')
+        with zipfile.ZipFile(archive, 'w') as zf:
+            zf.writestr('doc.txt', 'payload')
+        original_remove = main._remove_owned_tree
+
+        def block_stage(path):
+            if '.seavo-extract-' in path:
+                raise PermissionError('locked')
+            return original_remove(path)
+
+        warnings = []
+        with mock.patch.object(main, '_remove_owned_tree', side_effect=block_stage):
+            destination = main._transactional_extract_archive(
+                archive, cleanup_warning_callback=warnings.append
+            )
+        self.assertEqual(read_text(destination), 'payload')
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('.seavo-extract-', warnings[0])
+        self.assertIn('手动删除', warnings[0])
 
     def test_manifest_path_resource_limits(self):
         raw_entries = [{
@@ -1774,6 +3063,625 @@ class ArchiveSafetyTests(unittest.TestCase):
         self.assertTrue(os.path.isdir(destination))
         self.assertEqual(read_text(os.path.join(destination, filename)), '7z content')
         self.assert_no_staging()
+
+class WindowsDeviceNameTests(unittest.TestCase):
+    BAD_NAMES = (
+        'CON', 'PRN', 'AUX', 'NUL',
+        'CONIN$', 'CONOUT$', 'CON .txt', 'con.txt', 'CON.txt',
+        'COM1', 'COM9', 'COM\u00b9', 'COM\u00b2', 'COM\u00b3',
+        'LPT1', 'LPT9', 'LPT\u00b9', 'LPT\u00b3',
+        'COM\u00b9.txt', 'LPT\u00b3.log',
+    )
+    GOOD_NAMES = ('COM10.txt', 'LPT10.log', 'COM0', '中文目录', 'console.txt')
+
+    def test_validation_rejects_reserved_devices_and_allows_long_numbers(self):
+        for name in self.BAD_NAMES:
+            with self.subTest(name=name):
+                self.assertIsNotNone(main._validate_windows_filename(name))
+        for name in self.GOOD_NAMES:
+            with self.subTest(name=name):
+                self.assertIsNone(main._validate_windows_filename(name))
+
+    def test_structure_folder_and_archive_path_share_the_same_rule(self):
+        for name in self.BAD_NAMES:
+            with self.subTest(name=name):
+                self.assertIsNone(main._safe_structure_folder_name(name))
+                with self.assertRaises(main.ArchiveSafetyError):
+                    main._normalize_archive_member_path('dir/' + name)
+        for name in self.GOOD_NAMES:
+            with self.subTest(name=name):
+                self.assertEqual(main._safe_structure_folder_name(name), name)
+                self.assertEqual(
+                    main._normalize_archive_member_path('dir/' + name),
+                    ('dir', name),
+                )
+
+
+class PasteTargetTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT)
+        self.root = self.temp_dir.name
+        self.project_a = os.path.join(self.root, 'projectA')
+        self.project_b = os.path.join(self.root, 'projectB')
+        self.sub = os.path.join(self.project_a, 'sub')
+        os.makedirs(self.sub)
+        os.makedirs(self.project_b)
+        self.file_path = os.path.join(self.sub, 'doc.txt')
+        with open(self.file_path, 'w', encoding='utf-8') as stream:
+            stream.write('x')
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _window(self, selected, primary=None, current=None, hidden=False):
+        return SimpleNamespace(
+            file_tree=SimpleNamespace(isHidden=lambda: hidden),
+            current_folder=self.project_a if current is None else current,
+            _get_selected_file_paths=lambda: list(selected),
+            _get_primary_selected_file_path=lambda: primary,
+            statusBar=mock.Mock(),
+            paste_copy=mock.Mock(),
+        )
+
+    def test_target_resolution_for_file_folder_multi_and_empty(self):
+        window = self._window([self.sub])
+        self.assertEqual(main._resolve_paste_target(window), (self.sub, False))
+        window = self._window([self.file_path])
+        self.assertEqual(main._resolve_paste_target(window), (self.sub, False))
+        window = self._window([self.sub, self.file_path], current=self.project_a)
+        self.assertEqual(main._resolve_paste_target(window), (self.project_a, True))
+        window = self._window([], primary=self.file_path)
+        self.assertEqual(main._resolve_paste_target(window), (self.sub, False))
+        window = self._window([], primary=None, current=self.project_b)
+        self.assertEqual(main._resolve_paste_target(window), (self.project_b, False))
+        window = self._window([self.file_path], hidden=True)
+        self.assertEqual(main._resolve_paste_target(window), (None, False))
+
+    def test_edit_menu_and_ctrl_v_paste_to_the_same_target(self):
+        window = self._window([self.sub, self.file_path])
+        main.MainWindow._edit_paste_copy(window)
+        window.paste_copy.assert_called_once_with(self.project_a)
+        self.assertIn(
+            '多个项目',
+            window.statusBar.return_value.showMessage.call_args.args[0],
+        )
+
+        window = self._window([self.file_path])
+        self.assertTrue(main.MainWindow.paste_to_selected_target(window))
+        window.paste_copy.assert_called_once_with(self.sub)
+
+        window = self._window([], current=self.project_b)
+        self.assertTrue(main.MainWindow.paste_to_selected_target(window))
+        window.paste_copy.assert_called_once_with(self.project_b)
+
+    def test_search_hidden_tree_does_not_paste(self):
+        window = self._window([self.file_path], hidden=True)
+        self.assertFalse(main.MainWindow.paste_to_selected_target(window))
+        main.MainWindow._edit_paste_copy(window)
+        window.paste_copy.assert_not_called()
+
+
+class SaveVersionAvailabilityTests(unittest.TestCase):
+    def _menu_window(self, paths, hidden=False):
+        window = SimpleNamespace(
+            file_tree=SimpleNamespace(isHidden=lambda: hidden),
+            current_folder='C:/project',
+            _get_selected_file_paths=lambda: list(paths),
+            _has_pasteable_clipboard=lambda: False,
+            copy_shortcut=None,
+            paste_shortcut=None,
+        )
+        for name in (
+            'edit_copy_action', 'edit_copy_full_action', 'edit_copy_rel_action',
+            'edit_reveal_action', 'edit_zip_action', 'edit_paste_action',
+            'edit_rename_action', 'edit_save_version_action', 'edit_terminal_action',
+            'edit_extract_action', 'edit_archive_action', 'edit_recycle_action',
+        ):
+            setattr(window, name, mock.Mock())
+        return window
+
+    def test_save_version_enabled_only_for_single_regular_file(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            file_path = os.path.join(root, 'doc.txt')
+            with open(file_path, 'w', encoding='utf-8') as stream:
+                stream.write('x')
+            other = os.path.join(root, 'other.txt')
+            with open(other, 'w', encoding='utf-8') as stream:
+                stream.write('y')
+            cases = (
+                ([file_path], False, True),
+                ([root], False, False),
+                ([file_path, other], False, False),
+                ([], False, False),
+                ([file_path], True, False),
+            )
+            for paths, hidden, expected in cases:
+                with self.subTest(paths=paths, hidden=hidden):
+                    window = self._menu_window(paths, hidden=hidden)
+                    main.MainWindow._update_edit_menu_state(window)
+                    window.edit_save_version_action.setEnabled.assert_called_once_with(expected)
+
+    def test_direct_save_version_call_without_regular_file_gives_feedback(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            window = SimpleNamespace(
+                _get_selected_file_paths=lambda: [root],
+                statusBar=mock.Mock(),
+                save_file_version=mock.Mock(),
+            )
+            main.MainWindow._edit_save_version(window)
+            window.save_file_version.assert_not_called()
+            self.assertIn(
+                '单个可用文件',
+                window.statusBar.return_value.showMessage.call_args.args[0],
+            )
+
+            stub = SimpleNamespace(statusBar=mock.Mock())
+            before = set(os.listdir(root))
+            main.MainWindow.save_file_version(stub, root)
+            self.assertEqual(set(os.listdir(root)), before)
+            self.assertIn(
+                '单个可用文件',
+                stub.statusBar.return_value.showMessage.call_args.args[0],
+            )
+
+
+class LongTempNameTests(unittest.TestCase):
+    def test_long_target_names_do_not_fail_because_of_temp_name(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            source = os.path.join(root, 'source.txt')
+            with open(source, 'w', encoding='utf-8') as stream:
+                stream.write('payload')
+            for length in (241, 242, 250):
+                with self.subTest(length=length):
+                    name = 'a' * (length - 4) + '.txt'
+                    destination = os.path.join(root, name)
+                    main._copy_file_exclusive(source, destination)
+                    self.assertEqual(read_text(destination), 'payload')
+            chinese = '中' * 240 + '.txt'
+            destination = os.path.join(root, chinese)
+            main._copy_file_exclusive(source, destination)
+            self.assertEqual(read_text(destination), 'payload')
+            leftovers = [
+                name for name in os.listdir(root)
+                if name.startswith('.seavo-copy-')
+            ]
+            self.assertEqual(leftovers, [])
+
+    def test_failed_commit_cleans_short_temp_file(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            source = os.path.join(root, 'source.txt')
+            with open(source, 'w', encoding='utf-8') as stream:
+                stream.write('payload')
+            destination = os.path.join(root, 'target.txt')
+            with mock.patch.object(
+                main.os, 'rename', side_effect=OSError(206, 'name too long')
+            ):
+                with self.assertRaises(OSError):
+                    main._copy_file_exclusive(source, destination)
+            self.assertFalse(os.path.exists(destination))
+            leftovers = [
+                name for name in os.listdir(root)
+                if name.startswith('.seavo-copy-')
+            ]
+            self.assertEqual(leftovers, [])
+
+    def test_safe_write_json_supports_long_config_name(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            # 247 字符的配置名：旧式“文件名做前缀”的临时名会超过 255，锁文件仍合法
+            path = os.path.join(root, 'c' * 242 + '.json')
+            stub = SimpleNamespace(
+                CONFIG_FILE=None,
+                COMMENTS_FILE=None,
+                _save_error='',
+                _settings_base=None,
+                _comments_base={},
+                make_file_hidden=lambda _path: None,
+            )
+            stub.safe_write_json = main.MainWindow.safe_write_json.__get__(stub)
+            self.assertTrue(stub.safe_write_json(path, {'value': 1}))
+            with open(path, encoding='utf-8') as stream:
+                self.assertEqual(json.load(stream), {'value': 1})
+            leftovers = [
+                name for name in os.listdir(root)
+                if name.startswith('.seavo-json-')
+            ]
+            self.assertEqual(leftovers, [])
+
+
+class FileInUsePromptTests(unittest.TestCase):
+    def test_in_use_error_message_offers_retry(self):
+        message = main._format_file_operation_error(PermissionError(13, 'used'))
+        self.assertIn('系统错误 13', message)
+        self.assertIn('占用', message)
+        self.assertIn('重试', message)
+        normal = main._format_file_operation_error(FileNotFoundError(2, 'missing'))
+        self.assertNotIn('占用', normal)
+
+    def test_rename_in_use_shows_retry_hint(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            path = os.path.join(root, 'old.txt')
+            with open(path, 'w', encoding='utf-8') as stream:
+                stream.write('x')
+            window = SimpleNamespace(
+                _reset_preview=mock.Mock(),
+                statusBar=mock.Mock(),
+            )
+            with mock.patch.object(main, 'RenameDialog') as dialog_class:
+                dialog_class.return_value.exec_.return_value = True
+                dialog_class.return_value.get_new_name.return_value = 'new.txt'
+                with mock.patch.object(
+                    main.os, 'rename', side_effect=PermissionError(13, 'used')
+                ):
+                    with mock.patch.object(main.QMessageBox, 'warning') as warning:
+                        main.MainWindow.rename_item(window, path)
+            message = warning.call_args.args[2]
+            self.assertIn('重命名失败', message)
+            self.assertIn('占用', message)
+            self.assertIn('重试', message)
+
+
+class DocumentPreviewBudgetTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT)
+        self.root = self.temp_dir.name
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _make_xlsx(self, name, value='hello'):
+        import openpyxl
+        path = os.path.join(self.root, name)
+        workbook = openpyxl.Workbook()
+        workbook.active['A1'] = value
+        workbook.save(path)
+        workbook.close()
+        return path
+
+    def _make_docx(self, name, text='hello'):
+        import docx
+        path = os.path.join(self.root, name)
+        document = docx.Document()
+        document.add_paragraph(text)
+        document.save(path)
+        return path
+
+    def test_small_office_files_preview_normally(self):
+        xlsx = self._make_xlsx('small.xlsx', 'BOM数据')
+        docx = self._make_docx('small.docx', '说明文字')
+        self.assertIn('BOM数据', main._read_excel_preview(xlsx, '.xlsx'))
+        self.assertIn('说明文字', main._read_word_preview(docx, '.docx'))
+
+    def test_empty_and_corrupt_office_files_report_instead_of_raising(self):
+        empty = os.path.join(self.root, 'empty.xlsx')
+        with open(empty, 'wb'):
+            pass
+        corrupt = os.path.join(self.root, 'corrupt.xlsx')
+        with open(corrupt, 'wb') as stream:
+            stream.write(b'not a zip file')
+        self.assertIn('已跳过预览', main._read_excel_preview(empty, '.xlsx'))
+        self.assertIn('已跳过预览', main._read_excel_preview(corrupt, '.xlsx'))
+        self.assertIn('已跳过预览', main._read_word_preview(empty, '.docx'))
+
+    def test_missing_dependency_is_reported(self):
+        path = self._make_xlsx('dep.xlsx')
+        with mock.patch.object(main, 'load_workbook', None):
+            self.assertIn('需要安装openpyxl', main._read_excel_preview(path, '.xlsx'))
+        document = self._make_docx('dep.docx')
+        with mock.patch.object(main, 'Document', None):
+            self.assertIn('需要安装python-docx', main._read_word_preview(document, '.docx'))
+        pdf = os.path.join(self.root, 'dep.pdf')
+        with open(pdf, 'wb') as stream:
+            stream.write(b'%PDF-1.4')
+        with mock.patch.object(main, 'PdfReader', None):
+            self.assertIn('需要安装PyPDF2', main._read_pdf_preview(pdf))
+
+    def test_small_archive_with_declared_expansion_over_limit_skips_parser(self):
+        xlsx = self._make_xlsx('expanded.xlsx')
+        with mock.patch.object(main, 'PREVIEW_OFFICE_MAX_TOTAL_UNCOMPRESSED_BYTES', 100):
+            with mock.patch.object(main, 'load_workbook') as loader:
+                text = main._read_excel_preview(xlsx, '.xlsx')
+        loader.assert_not_called()
+        self.assertIn('原应用', text)
+        self.assertIn('展开总量', text)
+        document = self._make_docx('expanded.docx')
+        with mock.patch.object(main, 'PREVIEW_OFFICE_MAX_TOTAL_UNCOMPRESSED_BYTES', 100):
+            with mock.patch.object(main, 'Document') as document_loader:
+                text = main._read_word_preview(document, '.docx')
+        document_loader.assert_not_called()
+        self.assertIn('展开总量', text)
+
+    def test_overlong_cell_and_paragraph_are_truncated(self):
+        xlsx = self._make_xlsx('long.xlsx', 'X' * 1000)
+        with mock.patch.object(main, 'PREVIEW_DOCUMENT_MAX_CHARS', 200):
+            text = main._read_excel_preview(xlsx, '.xlsx')
+        self.assertIn('已截断显示', text)
+        self.assertNotIn('X' * 1000, text)
+        document = self._make_docx('long.docx', 'Y' * 1000)
+        with mock.patch.object(main, 'PREVIEW_DOCUMENT_MAX_CHARS', 200):
+            text = main._read_word_preview(document, '.docx')
+        self.assertIn('已截断显示', text)
+        self.assertNotIn('Y' * 1000, text)
+
+    def test_independent_cell_and_paragraph_limits(self):
+        xlsx = self._make_xlsx('celllimit.xlsx', 'X' * 1000)
+        with mock.patch.object(main, 'PREVIEW_EXCEL_MAX_CELL_CHARS', 10):
+            text = main._read_excel_preview(xlsx, '.xlsx')
+        self.assertIn('已截断显示', text)
+        self.assertNotIn('X' * 11, text)
+        document = self._make_docx('paralimit.docx', 'Y' * 1000)
+        with mock.patch.object(main, 'PREVIEW_DOCX_MAX_PARAGRAPH_CHARS', 10):
+            text = main._read_word_preview(document, '.docx')
+        self.assertIn('已截断显示', text)
+        self.assertNotIn('Y' * 11, text)
+
+    def test_pdf_page_limit_truncates_output(self):
+        pdf = os.path.join(self.root, 'page.pdf')
+        with open(pdf, 'wb') as stream:
+            stream.write(b'%PDF-1.4')
+        page = SimpleNamespace(extract_text=lambda: 'A' * 100)
+        reader = SimpleNamespace(pages=[page])
+        with mock.patch.object(main, 'PdfReader', return_value=reader):
+            with mock.patch.object(main, 'PREVIEW_PDF_MAX_PAGE_CHARS', 10):
+                text = main._read_pdf_preview(pdf)
+        self.assertIn('本页内容过长', text)
+        self.assertNotIn('A' * 11, text)
+
+    def test_normal_multi_sheet_workbook_and_multiple_paragraphs(self):
+        import openpyxl
+        import docx
+        xlsx = os.path.join(self.root, 'multi.xlsx')
+        workbook = openpyxl.Workbook()
+        workbook.active['A1'] = '第一表'
+        workbook.active['A2'] = 'BOM'
+        second = workbook.create_sheet('第二表')
+        second['B2'] = '第二页数据'
+        workbook.save(xlsx)
+        workbook.close()
+        text = main._read_excel_preview(xlsx, '.xlsx')
+        self.assertIn('第一表', text)
+        self.assertIn('BOM', text)
+        self.assertIn('第二页数据', text)
+        document_path = os.path.join(self.root, 'multi.docx')
+        document = docx.Document()
+        document.add_paragraph('第一段')
+        document.add_paragraph('第二段')
+        document.save(document_path)
+        text = main._read_word_preview(document_path, '.docx')
+        self.assertIn('第一段', text)
+        self.assertIn('第二段', text)
+
+    def test_pdf_size_limit_skips_reader_before_opening(self):
+        pdf = os.path.join(self.root, 'large.pdf')
+        with open(pdf, 'wb') as stream:
+            stream.write(b'%PDF-1.4' + b'0' * 100)
+        with mock.patch.object(main, 'PREVIEW_PDF_MAX_INPUT_BYTES', 10):
+            with mock.patch.object(main, 'PdfReader') as reader:
+                text = main._read_pdf_preview(pdf)
+        reader.assert_not_called()
+        self.assertIn('上限', text)
+
+    def test_preview_releases_handles_before_renaming(self):
+        xlsx = self._make_xlsx('rename.xlsx')
+        main._read_excel_preview(xlsx, '.xlsx')
+        renamed = xlsx + '.moved'
+        os.rename(xlsx, renamed)
+        self.assertTrue(os.path.isfile(renamed))
+        document = self._make_docx('rename.docx')
+        main._read_word_preview(document, '.docx')
+        renamed_doc = document + '.moved'
+        os.rename(document, renamed_doc)
+        self.assertTrue(os.path.isfile(renamed_doc))
+
+
+class ZipPreviewBudgetTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT)
+        self.root = self.temp_dir.name
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _make_zip(self, name, entries):
+        path = os.path.join(self.root, name)
+        with zipfile.ZipFile(path, 'w') as archive:
+            for entry in entries:
+                archive.writestr(entry, b'')
+        return path
+
+    def test_parse_budget_rejects_before_zipfile_construction(self):
+        path = self._make_zip('two.zip', ['a.txt', 'b.txt'])
+        worker = main.ArchivePreviewThread(path, None, None)
+        with mock.patch.object(main, 'PREVIEW_ZIP_MAX_PARSE_ENTRIES', 1):
+            with mock.patch('zipfile.ZipFile') as zip_class:
+                with self.assertRaises(main.ArchiveSafetyError) as context:
+                    worker._read_preview()
+        zip_class.assert_not_called()
+        self.assertIn('解析上限', str(context.exception))
+
+    def test_central_directory_budget_rejects_before_zipfile_construction(self):
+        path = self._make_zip('two.zip', ['a.txt', 'b.txt'])
+        worker = main.ArchivePreviewThread(path, None, None)
+        with mock.patch.object(main, 'PREVIEW_ZIP_MAX_CENTRAL_DIRECTORY_BYTES', 1):
+            with mock.patch('zipfile.ZipFile') as zip_class:
+                with self.assertRaises(main.ArchiveSafetyError):
+                    worker._read_preview()
+        zip_class.assert_not_called()
+
+    def test_zip_comment_is_accepted_and_metadata_mismatch_is_rejected(self):
+        path = self._make_zip('comment.zip', ['a.txt'])
+        with zipfile.ZipFile(path, 'a') as archive:
+            archive.comment = b'x' * 1000
+        self.assertEqual(main._read_zip_preview_directory_summary(path)[0], 1)
+
+        with open(path, 'rb') as stream:
+            data = bytearray(stream.read())
+        eocd = data.rfind(b'PK\x05\x06')
+        # 把 EOCD 的“本分卷条目数”改为与总数不一致，且不含 ZIP64 记录
+        data[eocd + 8:eocd + 10] = (2).to_bytes(2, 'little')
+        with open(path, 'wb') as stream:
+            stream.write(data)
+        with self.assertRaises(main.ArchiveSafetyError):
+            main._read_zip_preview_directory_summary(path)
+
+    def test_display_budget_truncates_5001_entries_after_budget_pass(self):
+        path = self._make_zip('many.zip', ['e%05d.txt' % index for index in range(5001)])
+        worker = main.ArchivePreviewThread(path, None, None)
+        results = []
+        worker.preview_ready.connect(results.append)
+        worker.run()
+        self.assertIn('条目数：5001', results[0])
+        self.assertIn('仅列出前 5000 项', results[0])
+
+    def test_declared_entry_count_must_match_central_directory_records(self):
+        path = self._make_zip('mismatch.zip', ['a.txt', 'b.txt'])
+        with open(path, 'rb') as stream:
+            data = bytearray(stream.read())
+        eocd = data.rfind(b'PK\x05\x06')
+        data[eocd + 8:eocd + 10] = (1).to_bytes(2, 'little')
+        data[eocd + 10:eocd + 12] = (1).to_bytes(2, 'little')
+        with open(path, 'wb') as stream:
+            stream.write(data)
+        worker = main.ArchivePreviewThread(path, None, None)
+        with self.assertRaises(main.ArchiveSafetyError) as context:
+            worker._read_preview()
+        self.assertIn('不一致', str(context.exception))
+
+    def test_file_changed_after_budget_check_is_rejected(self):
+        path = self._make_zip('changed.zip', ['a.txt'])
+        original_check = main._check_zip_preview_budget
+
+        def check_then_change(file_path):
+            result = original_check(file_path)
+            with open(file_path, 'ab') as stream:
+                stream.write(b'x')
+            return result
+
+        worker = main.ArchivePreviewThread(path, None, None)
+        with mock.patch.object(
+            main, '_check_zip_preview_budget', side_effect=check_then_change
+        ):
+            with self.assertRaises(main.ArchiveSafetyError) as context:
+                worker._read_preview()
+        self.assertIn('预检后发生变化', str(context.exception))
+
+    def test_zip64_directory_summary_and_preview(self):
+        path = self._make_zip('zip64.zip', ['a.txt', 'b.txt'])
+        with open(path, 'rb') as stream:
+            data = bytes(stream.read())
+        eocd = data.rfind(b'PK\x05\x06')
+        (
+            _disk, _cd_disk, _entries_disk, total,
+            cd_size, cd_offset, _comment_len,
+        ) = struct.unpack_from('<HHHHIIH', data, eocd + 4)
+        prefix = data[:eocd]
+        zip64_offset = len(prefix)
+        zip64_eocd = struct.pack(
+            '<4sQHHIIQQQQ',
+            b'PK\x06\x06', 44, 45, 45, 0, 0,
+            total, total, cd_size, cd_offset,
+        )
+        locator = struct.pack('<4sIQI', b'PK\x06\x07', 0, zip64_offset, 1)
+        eocd_record = struct.pack(
+            '<4sHHHHIIH',
+            b'PK\x05\x06', 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0,
+        )
+        with open(path, 'wb') as stream:
+            stream.write(prefix + zip64_eocd + locator + eocd_record)
+        summary = main._read_zip_preview_directory_summary(path)
+        self.assertEqual(summary[0], total)
+        worker = main.ArchivePreviewThread(path, None, None)
+        text = worker._read_preview()
+        self.assertIn('条目数：2', text)
+        self.assertIn('a.txt', text)
+
+
+class ReleaseUrlTests(unittest.TestCase):
+    def _open(self, url):
+        with mock.patch.object(main.os, 'startfile', create=True) as startfile:
+            main.MainWindow._open_url(SimpleNamespace(), url)
+        self.assertTrue(startfile.called)
+        return startfile.call_args[0][0]
+
+    def test_allows_project_release_and_tag_pages(self):
+        for url in (
+            main.GITHUB_RELEASES_URL,
+            main.GITHUB_RELEASES_URL + '/',
+            main.GITHUB_RELEASES_URL + '/tag/v0.7.2',
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(self._open(url), url)
+
+    def test_invalid_release_urls_fall_back_to_builtin_page(self):
+        bad_values = [
+            '',
+            None,
+            'https://',
+            'ftp://github.com/FengBujue0104/SeavoExplorer/releases',
+            'javascript:alert(1)',
+            r'C:\temp\page.html',
+            r'\\server\share\page.html',
+            'file:///C:/temp/page.html',
+            'https://github.com.evil.com/FengBujue0104/SeavoExplorer/releases',
+            'https://github.com@evil.com/FengBujue0104/SeavoExplorer/releases',
+            'https://github.com/FengBujue0104/OtherProject/releases',
+            'http://github.com/FengBujue0104/SeavoExplorer/releases',
+            'https://github.com/FengBujue0104/SeavoExplorer/releases?run=1',
+            'https://github.com/FengBujue0104/SeavoExplorer/releases/tag/../../x',
+            'https://github.com/FengBujue0104/SeavoExplorer/releases/tag/v 1',
+            'https://github.com/FengBujue0104/SeavoExplorer/releases/download/v0.7.2/SeavoExplorer.exe',
+        ]
+        for url in bad_values:
+            with self.subTest(url=url):
+                opened = self._open(url)
+                self.assertEqual(opened, main.GITHUB_RELEASES_URL)
+                if url:
+                    self.assertNotEqual(opened, url)
+
+    def test_asset_cdn_host_is_still_allowed_for_downloads(self):
+        url = 'https://objects.githubusercontent.com/github-production-release-asset/1/2'
+        self.assertEqual(main._validate_network_url(url), url)
+
+    def test_release_dialog_opens_the_normalized_page(self):
+        stub = SimpleNamespace(_open_url=mock.Mock())
+
+        class FakeBox(object):
+            AcceptRole = 0
+            RejectRole = 1
+            Question = 2
+
+            def __init__(self, parent):
+                self.buttons = []
+
+            def setWindowTitle(self, *args):
+                pass
+
+            def setIcon(self, *args):
+                pass
+
+            def setText(self, *args):
+                pass
+
+            def addButton(self, text, role):
+                button = object()
+                self.buttons.append(button)
+                return button
+
+            def setDefaultButton(self, *args):
+                pass
+
+            def exec_(self):
+                pass
+
+            def clickedButton(self):
+                return self.buttons[0]
+
+        with mock.patch.object(main, 'QMessageBox', FakeBox):
+            accepted = main.MainWindow._ask_open_release_page(
+                stub, '标题', '消息', 'https://evil.example/releases'
+            )
+        self.assertTrue(accepted)
+        stub._open_url.assert_called_once_with(main.GITHUB_RELEASES_URL)
+
 
 class RegexSafetyRegressionTests(unittest.TestCase):
     def test_rejects_brace_quantifier_bypasses(self):
@@ -1869,6 +3777,62 @@ class RegexSafetyRegressionTests(unittest.TestCase):
                 stub.regex_state, stub.custom_mb_regex, main.DEFAULT_MB_RE
             )
             self.assertTrue(fallback)
+
+    def test_rejects_bounded_nested_repeat_with_variable_inner(self):
+        ok, error = main._validate_project_regex(r'^S(\d{3,4})(?:a{1,16}){16}b$')
+        self.assertFalse(ok)
+        self.assertIn('回溯', error)
+
+    def test_resolve_regex_falls_back_for_bounded_nested_repeat(self):
+        pattern, fallback = main._resolve_regex(
+            'custom', r'^S(\d{3,4})(?:a{1,16}){16}b$', main.DEFAULT_MB_RE
+        )
+        self.assertIs(pattern, main.DEFAULT_MB_RE)
+        self.assertTrue(fallback)
+
+    def test_load_settings_falls_back_only_for_dangerous_category(self):
+        safe_custom = r'^S(\d{4})$'
+        with tempfile.TemporaryDirectory() as root:
+            cfg = os.path.join(root, 'seavoexplorer.json')
+            with open(cfg, 'w', encoding='utf-8') as stream:
+                json.dump({
+                    'project_paths': [],
+                    'regex_state': 'custom',
+                    'custom_mb_regex': r'^S(\d{3,4})(?:a{1,16}){16}b$',
+                    'custom_db_regex': safe_custom,
+                }, stream)
+
+            class Stub(object):
+                pass
+
+            stub = Stub()
+            for name in (
+                '_init_default_settings',
+                'load_settings',
+                '_backup_corrupt_file',
+                '_get_default_quick_access_paths',
+            ):
+                setattr(stub, name, getattr(main.MainWindow, name).__get__(stub))
+            stub.CONFIG_FILE = cfg
+            stub.app_dir = root
+            stub._pending_load_warnings = []
+            stub.load_settings()
+            warnings = [item for item in stub._pending_load_warnings if '自定义项目正则无效' in item]
+            self.assertEqual(len(warnings), 1)
+            self.assertIn('主板', warnings[0])
+            self.assertNotIn('子卡', warnings[0])
+            # 原始危险规则不被静默清空
+            self.assertEqual(stub.custom_mb_regex, r'^S(\d{3,4})(?:a{1,16}){16}b$')
+            mb_pattern, mb_fallback = main._resolve_regex(
+                stub.regex_state, stub.custom_mb_regex, main.DEFAULT_MB_RE
+            )
+            self.assertIs(mb_pattern, main.DEFAULT_MB_RE)
+            self.assertTrue(mb_fallback)
+            db_pattern, db_fallback = main._resolve_regex(
+                stub.regex_state, stub.custom_db_regex, main.DEFAULT_DB_RE
+            )
+            self.assertEqual(db_pattern.pattern, safe_custom)
+            self.assertFalse(db_fallback)
 
 
 class TextPreviewEncodingTests(unittest.TestCase):
@@ -1972,6 +3936,61 @@ class ZipCreationTests(unittest.TestCase):
             names = zipfile.ZipFile(zip_path).namelist()
             self.assertEqual(names, ['tree/', 'tree/inner/', 'tree/inner/f.txt'])
             self.assertEqual(len(names), len(set(names)))
+
+    def test_member_conflict_key_detects_same_source_and_different_source(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            source = os.path.join(root, 'doc.txt')
+            with open(source, 'w', encoding='utf-8') as stream:
+                stream.write('x')
+            stub = self._stub()
+            seen = {}
+            self.assertTrue(main._record_zip_member(seen, 'doc.txt', source))
+            self.assertFalse(main._record_zip_member(seen, 'doc.txt', source))
+            other = os.path.join(root, 'other.txt')
+            with open(other, 'w', encoding='utf-8') as stream:
+                stream.write('y')
+            self.assertTrue(main._record_zip_member(seen, 'straße.txt', source))
+            self.assertFalse(main._record_zip_member(seen, 'STRASSE.txt', source))
+            with self.assertRaises(main.ArchiveSafetyError):
+                main._record_zip_member(seen, 'STRASSE.txt', other)
+
+    def test_synthetic_case_and_file_directory_conflicts_are_rejected(self):
+        def raw(name, is_dir=False):
+            return {
+                'name': name, 'size': 1, 'compressed_size': 1,
+                'is_dir': is_dir, 'encrypted': False,
+                'is_link': False, 'is_special': False,
+            }
+
+        for names in (
+            ('straße.txt', 'STRASSE.txt'),
+            ('A.txt', 'a.txt'),
+            ('Dir', 'dir/file.txt'),
+            ('a', 'a/b.txt'),
+        ):
+            with self.subTest(names=names):
+                with self.assertRaises(main.ArchiveSafetyError):
+                    main._build_archive_manifest(
+                        [raw(names[0]), raw(names[1])],
+                        100,
+                    )
+
+    def test_created_archive_round_trips_through_this_program(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP_ROOT) as root:
+            tree = os.path.join(root, 'tree')
+            inner = os.path.join(tree, 'inner')
+            os.makedirs(inner)
+            with open(os.path.join(inner, 'f.txt'), 'w', encoding='utf-8') as stream:
+                stream.write('payload')
+            stub = self._stub()
+            zip_path, _name, skipped, _undo = main.MainWindow._build_zip_file(
+                stub, root, 'out', [tree], root, lambda: False,
+            )
+            self.assertEqual(skipped, [])
+            destination = main._transactional_extract_archive(zip_path)
+            self.assertEqual(
+                read_text(os.path.join(destination, 'inner', 'f.txt')), 'payload'
+            )
 
 class FolderStructureNormalizationTests(unittest.TestCase):
     @classmethod
@@ -2283,7 +4302,7 @@ class UndoActionTests(unittest.TestCase):
             os.mkdir(source)
             os.mkdir(destination)
             def partial_copy(_source, staged, **_kwargs):
-                os.mkdir(staged)
+                os.makedirs(staged, exist_ok=True)
                 with open(os.path.join(staged, 'partial.txt'), 'w', encoding='utf-8') as stream:
                     stream.write('partial')
                 raise PermissionError('second file unavailable')

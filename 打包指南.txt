@@ -89,7 +89,7 @@ python -m venv .venv-build
 2. 核对 `main.py`、`pyproject.toml`、README 版本一致，以及两份图标完整。
 3. 检查所有顶层 Python 文件的 Python 3.8 grammar。
 4. 在清除 `PYTHONPATH`、`PYTHONHOME` 和外部 Qt 路径的环境中运行 `py_compile`、setuptools `pyproject.toml` 校验，再运行 `git diff --check`。
-5. 在同一净化环境中运行 `python -m unittest -q test_safety.py test_tooling.py`（当前共 218 项）。
+5. 在同一净化环境中运行 `python -m unittest -q test_safety.py test_tooling.py`（当前共 307 项：268 项产品测试 + 39 项构建发布工具测试）。
 6. 以净化后的 PATH 调用 `python -m PyInstaller --noconfirm --clean main.spec`。
 7. 审计 `Analysis-00.toc`：二进制来源只允许仓库、当前 Python 和 Windows 系统目录，避免 MiKTeX 等全局 PATH 中的 DLL 混入。
 8. 把 EXE 复制到临时目录，以净化 PATH 和 Qt offscreen 模式做 6 秒隔离启动冒烟；结束时按隔离目录定位并终止冒烟进程，不会读取真实 sidecar 配置，也不会借用宿主机的外部 Qt 插件或 DLL 路径。
@@ -137,7 +137,7 @@ dist/SeavoExplorer/
 - `main.spec` 固定 `upx=False`，避免未来 PATH 中偶然出现 UPX 后改变产物和杀软表现。
 - `.rar` / `.7z` 依赖用户安装并授权的外部可信 `7z.exe`，不会打入 EXE；ZIP 使用 Python 标准库。
 - manifest 的 `code_signing` 记录签名模式、主体、指纹和验证状态；未签名时 `mode=none`。
-- 当前发布（0.7.1）使用自签名证书进行 Authenticode 签名，但证书未受公共信任；其他电脑仍可能显示 SmartScreen“未知发布者”。版本资源和 SHA-256 不能替代可信代码签名。
+- 当前发布（0.7.2）使用自签名证书进行 Authenticode 签名，但证书未受公共信任；其他电脑仍可能显示 SmartScreen“未知发布者”。版本资源和 SHA-256 不能替代可信代码签名。
 
 ## 6. 发布前准备
 
@@ -161,7 +161,7 @@ git rev-list --left-right --count origin/main...HEAD
 
 要求：当前是 `main`、工作区完全干净、最后一条输出为 `0  0`，且 `origin` 指向 `FengBujue0104/SeavoExplorer`。
 
-### 代码签名（v0.7.1 使用自签名证书）
+### 代码签名（v0.7.2 使用自签名证书）
 
 1. 生成自签名证书（`.signing/` 已加入 `.gitignore`，私钥不要提交）：
 
@@ -170,6 +170,8 @@ git rev-list --left-right --count origin/main...HEAD
 ```
 
 脚本会输出指纹并生成 `SeavoExplorer-dev.cer`。使用证书存储签名时无需导出 PFX。遇到同名导出文件时脚本会停止。可用 `-OutputDir` 指定新的导出目录。
+
+需要 PFX 密码时请用 `.\make_self_signed_cert.ps1 -PromptPfxPassword` 交互输入，不要把密码写进 PowerShell 历史或命令行参数。
 
 2. 用证书存储模式签名并构建：
 
@@ -190,7 +192,11 @@ signtool verify /pa /all /v .\dist\SeavoExplorer.exe
 
 - `Status=Valid`：当前机器信任该证书。
 - `Status=UnknownError` / `NotTrusted`：签名已存在，但证书未受信任；自签名在其他电脑上会这样。
-- v0.7.1 发布使用 `SEAVO_SIGN_ALLOW_UNTRUSTED=1` 允许未受信任的自签名证书。发布到公共信任环境时使用受信任证书，并将该值设为 `0`。
+- v0.7.2 发布使用 `SEAVO_SIGN_ALLOW_UNTRUSTED=1` 允许未受信任的自签名证书。发布到公共信任环境时使用受信任证书，并将该值设为 `0`。
+
+### PFX 模式的已知限制与迁移
+
+默认推荐 `SEAVO_SIGN_MODE=store`。`SEAVO_SIGN_MODE=pfx` 仍保留兼容，但 `signtool` 只支持通过命令行 `/p` 接收 PFX 密码，签名期间密码会出现在进程参数中；显示文本打码不能消除这一暴露。构建、测试、PyInstaller、冒烟、Git 和 gh 等非签名子进程默认不再继承 `SEAVO_SIGN*` 环境变量。迁移方法是先手工把 PFX 导入当前用户的“个人”证书存储，再改用 `store` 模式和证书指纹构建；程序不会自动导入证书，也不会静默改成未签名构建。是否移除 PFX 模式需要另行确认。
 
 4. 发布门禁（可选）：
 

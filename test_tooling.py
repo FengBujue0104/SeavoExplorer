@@ -645,6 +645,107 @@ class CodeSigningTests(unittest.TestCase):
             self.assertTrue(result['signed'])
             self.assertTrue(result['verified'])
 
+    def test_non_signing_subprocess_environments_drop_signing_secrets(self):
+        injected = {
+            'SEAVO_SIGN_MODE': 'pfx',
+            'SEAVO_SIGN_PFX': r'C:\secret\cert.pfx',
+            'SEAVO_SIGN_PFX_PASSWORD': 'super-secret',
+            'SEAVO_SIGN_CERT_SHA1': 'ABCDEF',
+            'SEAVO_REQUIRE_SIGNING': '1',
+        }
+        with mock.patch.dict(os.environ, injected, clear=False):
+            environment = build_support.build_subprocess_environment('onedir')
+            runtime_environment = build_support.runtime_subprocess_environment()
+            signing_environment = build_support.build_subprocess_environment(
+                'onedir', preserve_signing=True
+            )
+        for candidate in (environment, runtime_environment):
+            for name in injected:
+                self.assertNotIn(name, candidate)
+        self.assertEqual(signing_environment['SEAVO_SIGN_PFX_PASSWORD'], 'super-secret')
+        self.assertEqual(signing_environment['SEAVO_SIGN_PFX'], r'C:\secret\cert.pfx')
+
+    def test_run_command_default_environment_omits_signing_secrets(self):
+        injected = {
+            'SEAVO_SIGN_PFX_PASSWORD': 'super-secret',
+            'SEAVO_SIGN_PFX': r'C:\secret\cert.pfx',
+        }
+        result = SimpleNamespace(returncode=0)
+        with mock.patch.dict(os.environ, injected, clear=False):
+            with mock.patch.object(build_support.subprocess, 'run', return_value=result) as run:
+                build_support.run_command(['git', 'status'])
+        passed = run.call_args.kwargs['env']
+        self.assertNotIn('SEAVO_SIGN_PFX_PASSWORD', passed)
+        self.assertNotIn('SEAVO_SIGN_PFX', passed)
+        self.assertIn('PATH', passed)
+
+    def test_release_build_subprocess_explicitly_preserves_signing_environment(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                'SEAVO_SIGN_PFX_PASSWORD': 'super-secret',
+                'SEAVO_SIGN_PFX': r'C:\secret\cert.pfx',
+            },
+            clear=False,
+        ):
+            environment = release._build_child_environment()
+        self.assertEqual(environment['SEAVO_SIGN_PFX_PASSWORD'], 'super-secret')
+        self.assertEqual(environment['SEAVO_SIGN_PFX'], r'C:\secret\cert.pfx')
+
+    def test_release_notes_reflect_actual_signing_state(self):
+        cases = (
+            ({'mode': 'none', 'signed': False}, '尚未进行', False),
+            (
+                {
+                    'mode': 'pfx', 'signed': True, 'verified': False,
+                    'trusted': False, 'self_signed': True,
+                },
+                '自签名证书',
+                True,
+            ),
+            (
+                {
+                    'mode': 'pfx', 'signed': True, 'verified': False,
+                    'trusted': False, 'self_signed': False,
+                },
+                '未能验证',
+                True,
+            ),
+            (
+                {
+                    'mode': 'store', 'signed': True, 'verified': True,
+                    'trusted': True, 'self_signed': False,
+                },
+                '受信任证书',
+                True,
+            ),
+            (
+                {
+                    'mode': 'pfx', 'signed': True, 'verified': True,
+                    'trusted': True, 'self_signed': True,
+                },
+                '自签名证书',
+                True,
+            ),
+        )
+        for signing, expected, signed in cases:
+            with self.subTest(signing=signing):
+                manifest = {
+                    'source': {'commit': 'a' * 40},
+                    'artifact': {
+                        'name': 'SeavoExplorer.exe',
+                        'size': 3,
+                        'sha256': 'B' * 64,
+                    },
+                    'code_signing': signing,
+                }
+                notes = release._notes_prefix(manifest)
+                self.assertIn(expected, notes)
+                if signed:
+                    self.assertNotIn('尚未进行 Authenticode 代码签名', notes)
+                if signing.get('self_signed'):
+                    self.assertNotIn('已使用受信任证书', notes)
+
     def test_public_signing_manifest_excludes_secrets(self):
         public = build_support.public_signing_manifest({
             'mode': 'pfx',

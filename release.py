@@ -19,6 +19,7 @@ from build_support import (
     BUILD_TARGETS,
     BuildError,
     ROOT_DIR,
+    build_subprocess_environment,
     file_sha256,
     git_output,
     read_app_version,
@@ -34,6 +35,11 @@ MINIMUM_GH_VERSION = (2, 94, 0)
 
 class ReleaseError(RuntimeError):
     """发布前检或远端状态不符合安全发布条件。"""
+
+
+def _build_child_environment():
+    """发布构建子进程需要签名配置，其余子进程由 build_support 移除这些变量。"""
+    return build_subprocess_environment(preserve_signing=True)
 
 
 def normalize_version(value):
@@ -406,6 +412,33 @@ def _verify_snapshot_assets(expectations):
 def _notes_prefix(manifest):
     artifact = manifest['artifact']
     source = manifest['source']
+    signing = manifest.get('code_signing') or {}
+    if not signing.get('signed'):
+        signing_note = (
+            '> 该 EXE 尚未进行 Authenticode 代码签名；'
+            '请只从本发布页下载并核对哈希。'
+        )
+    elif signing.get('self_signed') is True:
+        signing_note = (
+            '> 该 EXE 已使用自签名证书进行 Authenticode 签名，但证书未受公共信任；'
+            '即使本机签名验证通过，也不代表公共可信；'
+            'Windows SmartScreen 仍可能提示“未知发布者”。请只从本发布页下载并核对哈希。'
+        )
+    elif signing.get('verified') is True and signing.get('trusted') is True:
+        signing_note = (
+            '> 该 EXE 已使用受信任证书进行 Authenticode 签名并通过验证；'
+            '请只从本发布页下载并核对哈希。'
+        )
+    elif signing.get('verified') is True:
+        signing_note = (
+            '> 该 EXE 已进行 Authenticode 签名且签名有效，但不能据此确认所有环境都公共信任；'
+            '请只从本发布页下载并核对哈希。'
+        )
+    else:
+        signing_note = (
+            '> 该 EXE 已进行 Authenticode 签名，但当前环境未能验证签名状态，'
+            '无法确认证书是否受公共信任；请只从本发布页下载并核对哈希。'
+        )
     return (
         '### 构建与校验\n\n'
         '- Commit：`{commit}`\n'
@@ -418,13 +451,7 @@ def _notes_prefix(manifest):
         name=artifact['name'],
         size=artifact['size'],
         sha256=artifact['sha256'],
-        signing_note=(
-            '> 该 EXE 已使用自签名证书进行 Authenticode 签名，但证书未受公共信任；'
-            'Windows SmartScreen 仍可能提示“未知发布者”。请只从本发布页下载并核对哈希。'
-            if (manifest.get('code_signing') or {}).get('signed')
-            and not (manifest.get('code_signing') or {}).get('trusted')
-            else '> 该 EXE 尚未进行 Authenticode 代码签名；请只从本发布页下载并核对哈希。'
-        ),
+        signing_note=signing_note,
     )
 
 
@@ -604,7 +631,12 @@ def release(version, *, resume=False, notes_file=None, assume_yes=False):
             require_clean=True,
         )
     else:
-        run_command([sys.executable, 'build_onefile.py'])
+        # 构建子进程本身负责签名，需要保留签名配置；它内部的 PyInstaller、测试、
+        # 冒烟等孙进程由 build_support 另行移除这些变量。
+        run_command(
+            [sys.executable, 'build_onefile.py'],
+            env=_build_child_environment(),
+        )
         manifest = validate_release_artifacts(
             state['version'],
             state['head'],
